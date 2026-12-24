@@ -1,0 +1,51 @@
+name: Daily TW Stock LINE Notify
+
+on:
+  schedule:
+    # 週一至週五 台灣時間 15:30 (UTC 07:30) 台股盤後自動掃描並推播 LINE
+    - cron: '30 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '僅測試掃描並列印訊息，不發送 LINE (true/false)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "yfinance>=0.2.40" "pandas>=2.2.0" "numpy>=1.26.0" "requests>=2.31.0"
+
+      - name: Run post-market scanner and push to LINE
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          TZ: Asia/Taipei
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python line_bot_notify.py --dry-run
+          else
+            python line_bot_notify.py
+          fi
