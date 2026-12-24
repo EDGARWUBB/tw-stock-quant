@@ -148,7 +148,7 @@ with h_c3:
             vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
             box_reentry_stop_pct = st.slider("🛡️ 假突破停損：跌回箱頂 (%)", 1.0, 6.0, 2.5, 0.5)
             exit_lookback = st.slider("💰 波段停利：跌破近 M 日低點", 5, 30, 10, 1)
-            st.caption("🔒 已內建：真橫盤防斜坡、站上 MA60 季線、跳空 >5% 不追高、高點回落 12% 鎖利、最大 -7% 硬停損。")
+            st.caption("🔒 已內建：真橫盤防斜坡、站上 MA60 季線、隔日跳空 >5% 或離箱頂 >10% 不追高、高點回落 12% 鎖利、最大 -7% 硬停損。")
 
             use_vol_filter = vol_multiplier > 1.0
             use_box_tightness_filter = True
@@ -165,7 +165,7 @@ with h_c3:
             min_depth_pct = st.slider("📏 頸線最小深度 (%)", 4.0, 20.0, 6.0, 0.5)
             vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
             target_multiplier = st.slider("💰 等幅停利倍數", 0.8, 2.5, 1.2, 0.1)
-            st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳停損、跳空 >5% 不追高、高點回落 10% 鎖利。")
+            st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳停損、隔日跳空 >5% 或離頸線 >10% 不追高、高點回落 10% 鎖利。")
 
             pivot_window = 5
             min_foot_diff, max_foot_diff = -3.0, 5.0
@@ -187,7 +187,7 @@ with h_c3:
             initial_capital = st.number_input("初始資金", 100_000, 100_000_000, 1_000_000, 100_000)
             fee_discount = st.number_input("手續費折數", 0.10, 1.00, 0.28, 0.02)
 
-        use_chase_filter, max_entry_chase_pct = True, 5.0
+        use_chase_filter, max_next_open_gap_pct, max_entry_chase_pct = True, 5.0, 10.0
         use_pct_stop, stop_loss_pct = True, 7.0
         use_trailing_stop = True
         max_hold_days = 45
@@ -229,6 +229,7 @@ bt_cfg = BacktestConfig(
     fee_discount=float(fee_discount),
     slippage_pct=float(slippage_pct),
     use_chase_filter=use_chase_filter,
+    max_next_open_gap_pct=float(max_next_open_gap_pct),
     max_entry_chase_pct=float(max_entry_chase_pct),
     use_pct_stop=use_pct_stop,
     stop_loss_pct=float(stop_loss_pct),

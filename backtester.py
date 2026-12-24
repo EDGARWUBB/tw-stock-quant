@@ -33,7 +33,8 @@ class BacktestConfig:
     slippage_pct: float = 0.1           # 單邊滑價 (%)
     # 通用進場保護與風控
     use_chase_filter: bool = True       # 隔日開盤跳空過高不追買
-    max_entry_chase_pct: float = 5.0    # 隔日開盤價高於箱頂／頸線超過 X% 放棄進場
+    max_next_open_gap_pct: float = 5.0  # 隔日開盤相對突破日收盤跳空上限 (%)
+    max_entry_chase_pct: float = 10.0   # 隔日開盤相對箱頂／頸線累計上限 (%)
     use_pct_stop: bool = True           # 固定百分比停損
     stop_loss_pct: float = 7.0          # 固定停損幅度 (%)
     use_trailing_stop: bool = True      # 移動停損（自最高收盤回落）
@@ -231,10 +232,15 @@ def simulate_stock_trades(
                     skipped_limit_up += 1
                     continue
 
-            # 不追高跳空保護：若隔日開盤價已高出箱頂超過 max_entry_chase_pct%，放棄進場
-            if bt_config.use_chase_filter and sig.breakout_level > 0:
-                chase_pct = (raw_entry - sig.breakout_level) / sig.breakout_level * 100.0
-                if chase_pct > bt_config.max_entry_chase_pct:
+            # 不追高跳空保護：隔日開盤相對突破日收盤跳空 > 5%，或相對箱頂累計 > 10% 則放棄進場
+            if bt_config.use_chase_filter:
+                gap_pct = ((raw_entry - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+                chase_pct = (
+                    ((raw_entry - sig.breakout_level) / sig.breakout_level * 100.0)
+                    if sig.breakout_level > 0
+                    else 0.0
+                )
+                if gap_pct > bt_config.max_next_open_gap_pct or chase_pct > bt_config.max_entry_chase_pct:
                     skipped_chase += 1
                     continue
 
@@ -348,10 +354,15 @@ def simulate_stock_trades(
                     skipped_limit_up += 1
                     continue
 
-            # W 底同樣套用隔日開盤跳空過高不追買保護
-            if bt_config.use_chase_filter and pat.neckline > 0:
-                chase_pct = (raw_entry - pat.neckline) / pat.neckline * 100.0
-                if chase_pct > bt_config.max_entry_chase_pct:
+            # W 底同樣套用隔日開盤跳空 > 5% 或離頸線 > 10% 不追買保護
+            if bt_config.use_chase_filter:
+                gap_pct = ((raw_entry - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+                chase_pct = (
+                    ((raw_entry - pat.neckline) / pat.neckline * 100.0)
+                    if pat.neckline > 0
+                    else 0.0
+                )
+                if gap_pct > bt_config.max_next_open_gap_pct or chase_pct > bt_config.max_entry_chase_pct:
                     skipped_chase += 1
                     continue
 
