@@ -14,6 +14,14 @@ sys.path.insert(0, str(ROOT))
 from backtester import BacktestConfig, run_portfolio_backtest, simulate_stock_trades
 from charts import build_equity_html, build_kline_html
 from data_loader import batch_load_stock_data, load_stock_data
+from line_bot_notify import (
+    BOX_REENTRY_STOP_PCT,
+    LINE_MAX_TEXT_LEN,
+    STREAMLIT_APP_URL,
+    _filter_to_latest_trading_date,
+    build_fixed_trend_config,
+    format_line_message,
+)
 from patterns.trend_breakout import (
     TrendBreakoutConfig,
     compute_trend_indicators,
@@ -283,6 +291,82 @@ def test_failed_breakout_box_reentry_stop():
     assert len(sigs_ramp) == 0 and near_ramp is None, "每天漲 ~1% 的連漲斜坡股不應被誤判為橫盤箱型！"
 
 
+def test_line_bot_notify_formatting_and_config():
+    """驗證 LINE 盤後推播固定參數、最新日期過濾與訊息組裝（含空訊號必傳）。"""
+    cfg = build_fixed_trend_config()
+    assert cfg.entry_lookback == 40
+    assert cfg.exit_lookback == 20
+    assert cfg.max_box_height_pct == 15.0
+    assert cfg.vol_multiplier == 1.5
+    assert cfg.use_ma_filter and cfg.trend_ma_period == 60
+    assert cfg.use_horizontal_filter
+    assert cfg.min_avg_lots_20d == 1000.0 and cfg.min_avg_turnover_m_20d == 50.0
+    assert BOX_REENTRY_STOP_PCT == 5.0
+
+    # 1. 有突破與觀察標的 + 排除舊日期停牌股
+    b_df = pd.DataFrame(
+        [
+            {
+                "代碼": "2330",
+                "名稱": "台積電",
+                "突破日": "2026-12-24",
+                "最新收盤": 1080.0,
+                "箱頂突破價": 1060.0,
+                "箱幅(%)": 8.5,
+                "突破量比": 1.85,
+                "假突破停損價": 1007.0,
+            },
+            {
+                "代碼": "9999",
+                "名稱": "舊資料停牌股",
+                "突破日": "2026-12-10",
+                "最新收盤": 50.0,
+                "箱頂突破價": 49.0,
+                "箱幅(%)": 7.0,
+                "突破量比": 2.0,
+                "假突破停損價": 46.55,
+            },
+        ]
+    )
+    w_df = pd.DataFrame(
+        [
+            {
+                "代碼": "2454",
+                "名稱": "聯發科",
+                "最新收盤": 1390.0,
+                "箱頂突破價": 1410.0,
+                "距突破(%)": 1.42,
+                "箱幅(%)": 9.8,
+                "最新日期": "2026-12-24",
+            }
+        ]
+    )
+    mock_dfs = {
+        "2330": pd.DataFrame({"date": ["2026-12-24"]}),
+        "2454": pd.DataFrame({"date": ["2026-12-24"]}),
+        "9999": pd.DataFrame({"date": ["2026-12-10"]}),
+    }
+    fb, fw, eff_d = _filter_to_latest_trading_date(mock_dfs, b_df, w_df, "2026-12-24")
+    assert eff_d == "2026-12-24"
+    assert len(fb) == 1 and fb.iloc[0]["代碼"] == "2330"
+    assert len(fw) == 1 and fw.iloc[0]["代碼"] == "2454"
+
+    mkt_bull = {"symbol": "加權指數 ^TWII", "date": "2026-12-24", "close": 23120.5, "ma": 22850.0, "is_bull": True}
+    msg = format_line_message("2026-12-24", mkt_bull, fb, fw, total_universe=1950, scanned_count=420)
+    assert "2330 台積電" in msg and "假突破停損 1007" in msg
+    assert "2454 聯發科" in msg and "差 1.42%" in msg
+    assert "多頭可操作" in msg
+    assert STREAMLIT_APP_URL in msg
+    assert len(msg) <= LINE_MAX_TEXT_LEN
+
+    # 2. 無任何標的時仍必傳大盤狀態與「今日無符合標的」
+    mkt_bear = {"symbol": "加權指數 ^TWII", "date": "2026-12-24", "close": 21800.0, "ma": 22500.0, "is_bull": False}
+    empty_msg = format_line_message("2026-12-24", mkt_bear, pd.DataFrame(), pd.DataFrame())
+    assert "跌破季線" in empty_msg
+    assert "今日無符合標的" in empty_msg
+    assert STREAMLIT_APP_URL in empty_msg
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
@@ -290,3 +374,5 @@ if __name__ == "__main__":
     print("[PASS] 假突破跌回箱型停損 (-2.5%) 觸發邏輯測試通過")
     test_full_market_universe_and_batch_loader()
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
+    test_line_bot_notify_formatting_and_config()
+    print("[PASS] LINE 盤後推播固定參數、最新日過濾與訊息格式測試通過")
