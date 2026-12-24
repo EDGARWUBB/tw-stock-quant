@@ -226,6 +226,31 @@ def test_failed_breakout_box_reentry_stop():
     res_gap = simulate_stock_trades("2330", df_gap, WBottomConfig(), bc_chase, trend_config=tc)
     assert res_gap["skipped_chase"] == 1 and len(res_gap["trades"]) == 0
 
+    # 測試 4：每天緩漲 0.8%~1.0% 連漲 10~20 天的單邊斜坡股（即使總箱幅 <= 12%），必須被真橫盤濾網完全剔除！
+    ramp_rows = []
+    px = 100.0
+    for i in range(80):
+        px = px * 1.008  # 每天穩定緩漲 +0.8%（10日漲幅約 8.3% < 10% 箱幅上限）
+        vol = 3_000_000.0 if i == 75 else 1_500_000.0
+        ramp_rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": px * 0.998,
+                "high": px * 1.002,
+                "low": px * 0.996,
+                "close": px,
+                "volume": vol,
+            }
+        )
+    ramp_df = pd.DataFrame(ramp_rows)
+    tc_ramp = TrendBreakoutConfig(
+        entry_lookback=10,
+        max_box_height_pct=15.0,
+        use_horizontal_filter=True,
+    )
+    sigs_ramp, near_ramp = detect_trend_breakouts(ramp_df, tc_ramp)
+    assert len(sigs_ramp) == 0 and near_ramp is None, "每天漲 ~1% 的連漲斜坡股不應被誤判為橫盤箱型！"
+
 
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()

@@ -138,83 +138,60 @@ with h_c2:
     strategy_type = "trend" if strategy_choice.startswith("🚀") else "w_bottom"
 with h_c3:
     with st.popover("⚙️ 參數", use_container_width=True):
-        st.markdown("**回測區間**")
-        dc1, dc2 = st.columns(2)
-        with dc1:
-            start_date_val = st.date_input("起始", value=dt.date(2021, 1, 1), min_value=dt.date(2012, 1, 1))
-        with dc2:
-            end_date_val = st.date_input("結束", value=dt.date.today())
+        min_lots_filter = st.slider("💧 最低均量門檻 (張)", 200, 5000, 1000, 100)
+        use_liquidity_filter = True
+        min_turnover_m_filter = 50  # 自動保留成交值 >= 5,000 萬高價股
 
-        st.divider()
-        st.markdown("**💧 無量股過濾（當日 & 20日均量）**")
-        use_liquidity_filter = st.checkbox("啟用流動性濾網", value=True)
-        min_lots_filter = st.slider("最低張數 (張)", 100, 5000, 1000, 100, disabled=not use_liquidity_filter)
-        min_turnover_m_filter = st.slider(
-            "或高價股最低成交值 (百萬)", 0, 300, 50, 10, disabled=not use_liquidity_filter
-        )
-
-        st.divider()
         if strategy_type == "trend":
-            st.markdown("**🚀 箱型突破設定**")
-            entry_lookback = st.slider("箱型天數 N (日)", 10, 60, 20, 5)
-            exit_lookback = st.slider("防守出場 M (日低點)", 5, 30, 10, 1)
-            use_box_tightness_filter = st.checkbox("限制真箱型振幅上限", value=True)
-            max_box_height_pct = st.slider(
-                "箱幅上限 (%)", 10.0, 50.0, 25.0, 1.0, disabled=not use_box_tightness_filter
-            )
-            use_box_reentry_stop = st.checkbox("假突破跌回箱型停損", value=True)
-            box_reentry_stop_pct = st.slider(
-                "跌回箱頂下方 (%)", 1.0, 6.0, 2.5, 0.5, disabled=not use_box_reentry_stop
-            )
-            use_ma_filter = st.checkbox("季線多頭濾網", value=True)
-            trend_ma_period = st.select_slider(
-                "趨勢均線", options=[20, 60, 120, 200], value=60, disabled=not use_ma_filter
-            )
-            require_ma_align = st.checkbox("MA20 ≥ 趨勢均線", value=True, disabled=not use_ma_filter)
-            use_vol_filter = st.checkbox("量能放大濾網", value=True)
-            vol_multiplier = st.slider("量比倍數", 1.0, 3.0, 1.3, 0.1, disabled=not use_vol_filter)
-            use_channel_exit = st.checkbox(f"跌破 {exit_lookback} 日低點出場", value=True)
+            entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, 20, 5)
+            max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 20, 1))
+            vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
+            box_reentry_stop_pct = st.slider("🛡️ 假突破停損：跌回箱頂 (%)", 1.0, 6.0, 2.5, 0.5)
+            exit_lookback = st.slider("💰 波段停利：跌破近 M 日低點", 5, 30, 10, 1)
+            st.caption("🔒 已內建：真橫盤防斜坡、站上 MA60 季線、跳空 >5% 不追高、高點回落 12% 鎖利、最大 -7% 硬停損。")
 
-            pivot_window, min_bars, max_bars = 5, 10, 60
+            use_vol_filter = vol_multiplier > 1.0
+            use_box_tightness_filter = True
+            use_box_reentry_stop = True
+            use_ma_filter, trend_ma_period, require_ma_align = True, 60, True
+            use_channel_exit = True
+            trailing_stop_pct = 12.0
+            use_time_stop = False
+            pivot_window, min_bars, max_bars = 5, 10, 55
             min_foot_diff, max_foot_diff, min_depth_pct = -3.0, 5.0, 6.0
             use_foot_stop, use_target_tp, target_multiplier = True, False, 1.2
         else:
-            st.markdown("**📐 W 底設定**")
-            pivot_window = st.slider("轉折確認 k (天)", 3, 12, 5)
-            min_bars, max_bars = st.slider("兩腳間隔 (日)", 8, 90, (10, 60))
-            min_depth_pct = st.slider("頸線深度 (%)", 3.0, 20.0, 6.0, 0.5)
-            min_foot_diff, max_foot_diff = st.slider("兩腳價差 (%)", -8.0, 12.0, (-3.0, 5.0), 0.5)
-            use_vol_filter = st.checkbox("量能放大濾網", value=True)
-            vol_multiplier = st.slider("量比倍數", 1.0, 3.0, 1.3, 0.1, disabled=not use_vol_filter)
-            use_foot_stop = st.checkbox("跌破右腳停損", value=True)
-            use_target_tp = st.checkbox("等幅目標停利", value=True)
-            target_multiplier = st.slider("等幅倍數", 0.6, 2.5, 1.2, 0.1, disabled=not use_target_tp)
+            min_bars, max_bars = st.slider("📐 兩腳間隔範圍 (日)", 8, 80, (10, 55))
+            min_depth_pct = st.slider("📏 頸線最小深度 (%)", 4.0, 20.0, 6.0, 0.5)
+            vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
+            target_multiplier = st.slider("💰 等幅停利倍數", 0.8, 2.5, 1.2, 0.1)
+            st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳停損、跳空 >5% 不追高、高點回落 10% 鎖利。")
 
+            pivot_window = 5
+            min_foot_diff, max_foot_diff = -3.0, 5.0
+            use_vol_filter = vol_multiplier > 1.0
+            use_foot_stop, use_target_tp = True, True
+            trailing_stop_pct = 10.0
+            use_time_stop = True
             entry_lookback, exit_lookback, use_ma_filter = 20, 10, True
             trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
-            use_box_tightness_filter, max_box_height_pct = True, 25.0
+            use_box_tightness_filter, max_box_height_pct = True, 20.0
             use_box_reentry_stop, box_reentry_stop_pct = True, 2.5
 
-        st.divider()
-        st.markdown("**🛡️ 風控與成本**")
-        use_chase_filter = st.checkbox("隔日開盤跳空過高不追買", value=True)
-        max_entry_chase_pct = st.slider("跳空上限 (%)", 2.0, 12.0, 5.0, 0.5, disabled=not use_chase_filter)
-        use_pct_stop = st.checkbox("固定停損", value=True)
-        stop_loss_pct = st.slider("停損 (%)", 3.0, 15.0, 7.0, 0.5, disabled=not use_pct_stop)
-        use_trailing_stop = st.checkbox("移動停損", value=True)
-        trailing_stop_pct = st.slider(
-            "高點回落 (%)",
-            5.0,
-            25.0,
-            12.0 if strategy_type == "trend" else 10.0,
-            0.5,
-            disabled=not use_trailing_stop,
-        )
-        use_time_stop = st.checkbox("持有天數上限", value=(strategy_type == "w_bottom"))
-        max_hold_days = st.slider("最長天數", 15, 120, 45, 5, disabled=not use_time_stop)
-        initial_capital = st.number_input("初始資金", 100_000, 100_000_000, 1_000_000, 100_000)
-        fee_discount = st.number_input("手續費折數", 0.10, 1.00, 0.28, 0.02)
-        slippage_pct = st.number_input("滑價 (%)", 0.0, 1.0, 0.10, 0.05)
+        with st.expander("📅 回測區間 & 帳務設定", expanded=False):
+            dc1, dc2 = st.columns(2)
+            with dc1:
+                start_date_val = st.date_input("起始", value=dt.date(2021, 1, 1), min_value=dt.date(2012, 1, 1))
+            with dc2:
+                end_date_val = st.date_input("結束", value=dt.date.today())
+            initial_capital = st.number_input("初始資金", 100_000, 100_000_000, 1_000_000, 100_000)
+            fee_discount = st.number_input("手續費折數", 0.10, 1.00, 0.28, 0.02)
+
+        use_chase_filter, max_entry_chase_pct = True, 5.0
+        use_pct_stop, stop_loss_pct = True, 7.0
+        use_trailing_stop = True
+        max_hold_days = 45
+        slippage_pct = 0.10
 
 w_cfg = WBottomConfig(
     pivot_window=pivot_window,
@@ -460,10 +437,10 @@ with tab2:
     with s_c2:
         with st.popover("篩選條件", use_container_width=True):
             recent_bars_scan = st.slider("近 N 日內突破", 1, 10, 3)
-            watch_dist_scan = st.slider("觀察名單距突破 (%)", 1.0, 8.0, 3.0, 0.5)
-            max_scan_stocks = st.slider("全市場上限檔數", 100, 800, 550, 50)
-            include_etf_scan = st.checkbox("納入 ETF", value=False)
-            force_scan_refresh = st.checkbox("強制重抓日K", value=False)
+            watch_dist_scan = st.slider("觀察距箱頂 (%)", 1.0, 8.0, 3.0, 0.5)
+            force_scan_refresh = st.checkbox("強制重抓今日日K", value=False)
+        max_scan_stocks = 600
+        include_etf_scan = False
 
     custom_scan_str = default_pool_str
     if pool_mode_scan == "✏️ 自訂":

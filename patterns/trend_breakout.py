@@ -27,9 +27,11 @@ class TrendBreakoutConfig:
     use_vol_filter: bool = True            # 是否啟用突破量能放大濾網
     vol_ma_period: int = 20                # 均量週期
     vol_multiplier: float = 1.3            # 突破當日量 / 均量 倍數門檻
-    # 真箱型收斂濾網（排除已暴衝一倍的假箱型）
+    # 真箱型收斂與橫盤度濾網（排除暴衝假箱型與「每天漲1%連漲N天」的單邊斜坡股）
     use_box_tightness_filter: bool = True
-    max_box_height_pct: float = 25.0       # (箱頂 - 箱底) / 箱底 上限 (%)，預設 25%
+    max_box_height_pct: float = 20.0       # (箱頂 - 箱底) / 箱底 上限 (%)，預設 20%
+    use_horizontal_filter: bool = True     # 檢查真橫盤（箱頂需提前熟成 + 前後段均價不得為單邊斜坡）
+    max_box_drift_ratio: float = 0.60      # 箱內前後 1/3 均價位移佔箱高上限（斜坡股約 0.75~0.95 會被剔除）
     # 當下歷史流動性濾網（排除過去無量冷門期）
     use_liquidity_filter: bool = True
     min_avg_lots_20d: float = 1000.0       # 過去 20 日均量門檻（張，1 張 = 1,000 股）
@@ -89,6 +91,39 @@ def _passes_liquidity(
     return lots_ok or val_ok
 
 
+def _is_true_horizontal_box(
+    box_highs: np.ndarray,
+    box_closes: np.ndarray,
+    b_low: float,
+    b_high: float,
+    max_drift_ratio: float = 0.60,
+) -> bool:
+    """
+    判斷區間是否為「真橫盤整理箱型」，排除「每天漲 1% 連漲 10 天」的單邊緩漲斜坡：
+    1. 箱頂熟成檢查：扣掉最後 3 天的前段區間，最高價必須已觸及箱高 75% 以上位置（代表壓力區早已建立並經過壓回整理，不是一路天天創高）。
+    2. 橫盤無斜坡檢查：箱型前 1/3 收盤均價與後 1/3 收盤均價的淨位移，佔總箱高比例 <= max_drift_ratio（預設 60%）。
+    """
+    m = len(box_closes)
+    box_range = b_high - b_low
+    if m < 6 or box_range <= 0:
+        return False
+
+    # 1. 前段（至少 4 個交易日以前）必須已經測試過箱頂附近壓力區
+    early_high = float(np.max(box_highs[:-3]))
+    if early_high < (b_low + box_range * 0.75):
+        return False
+
+    # 2. 前 1/3 與後 1/3 的收盤中心不得呈現單邊大斜率爬升或崩跌
+    third = max(2, m // 3)
+    first_mean = float(np.mean(box_closes[:third]))
+    last_mean = float(np.mean(box_closes[-third:]))
+    drift_ratio = abs(last_mean - first_mean) / box_range
+    if drift_ratio > max_drift_ratio:
+        return False
+
+    return True
+
+
 def detect_trend_breakouts(
     df: pd.DataFrame, config: TrendBreakoutConfig
 ) -> Tuple[List[TrendSignal], Optional[TrendSignal]]:
@@ -101,6 +136,7 @@ def detect_trend_breakouts(
 
     ind = compute_trend_indicators(df, config)
     dates = ind["date"].astype(str).to_numpy()
+    highs = ind["high"].to_numpy(dtype=float)
     closes = ind["close"].to_numpy(dtype=float)
     volumes = ind["volume"].to_numpy(dtype=float)
     upper = ind["upper_channel"].to_numpy(dtype=float)
@@ -142,6 +178,17 @@ def detect_trend_breakouts(
         if config.use_box_tightness_filter and box_h_pct > config.max_box_height_pct:
             continue
 
+        start_idx = max(0, t - lookback)
+        if config.use_horizontal_filter:
+            if not _is_true_horizontal_box(
+                highs[start_idx:t],
+                closes[start_idx:t],
+                b_low,
+                b_high,
+                config.max_box_drift_ratio,
+            ):
+                continue
+
         vol_ratio = (
             float(volumes[t] / vol_ma[t])
             if (not np.isnan(vol_ma[t]) and vol_ma[t] > 0)
@@ -150,7 +197,6 @@ def detect_trend_breakouts(
         if config.use_vol_filter and vol_ratio < config.vol_multiplier:
             continue
 
-        start_idx = max(0, t - lookback)
         lots_now = round(float(vol_ma20[t]) / 1000.0, 0) if not np.isnan(vol_ma20[t]) else 0.0
         triggered.append(
             TrendSignal(
@@ -194,10 +240,18 @@ def detect_trend_breakouts(
         else 999.0
     )
     box_tight_ok = (not config.use_box_tightness_filter) or (near_box_h_pct <= config.max_box_height_pct)
+    horiz_ok = (not config.use_horizontal_filter) or _is_true_horizontal_box(
+        highs[recent_slice_start : last + 1],
+        closes[recent_slice_start : last + 1],
+        recent_box_low,
+        next_breakout_level,
+        config.max_box_drift_ratio,
+    )
     if (
         liq_ok
         and ma_ok
         and box_tight_ok
+        and horiz_ok
         and (not already_triggered_last)
         and next_breakout_level > 0
         and closes[last] <= next_breakout_level
