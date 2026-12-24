@@ -20,7 +20,7 @@ from backtester import (
     simulate_stock_trades,
     trades_to_dataframe,
 )
-from charts import plot_equity_and_drawdown, plot_kline_chart
+from charts import render_equity_chart, render_kline_chart
 from data_loader import load_stock_data
 from patterns.trend_breakout import TrendBreakoutConfig, compute_trend_indicators
 from patterns.w_bottom import WBottomConfig
@@ -347,19 +347,11 @@ with tab1:
                     default_focus_idx = i_opt
                     break
 
-            c_f1, c_f2 = st.columns([2.3, 1])
-            with c_f1:
-                chosen_focus = st.selectbox(
-                    "🔍 K 線放大檢視焦點（切換單筆交易可看清完整轉折與突破線）",
-                    options=focus_options,
-                    index=default_focus_idx,
-                )
-            with c_f2:
-                enable_zoom = st.checkbox(
-                    "🖐️ 開啟圖表拖曳縮放",
-                    value=False,
-                    help="手機瀏覽預設鎖定圖表避免上下滑網頁時卡住；勾選後即可自由雙指縮放與左右拖曳。",
-                )
+            chosen_focus = st.selectbox(
+                "🔍 預設放大焦點（開啟後仍可直接雙指縮放、左右滑動看全部歷史）",
+                options=focus_options,
+                index=default_focus_idx,
+            )
 
             mode_type, mode_payload = focus_map[chosen_focus]
             n_total = len(df_single)
@@ -372,24 +364,24 @@ with tab1:
             focus_tr_obj = None
             hi_w_obj = None
             hi_trend_obj = None
+            init_range: tuple[int, int] = (max(0, n_total - 75), n_total - 1)
 
             if mode_type == "trade":
                 focus_tr_obj = mode_payload
                 s_i, e_i = focus_tr_obj.focus_slice_bounds(n_total)
-                df_slice = df_single.iloc[s_i:e_i].reset_index(drop=True)
-                ind_slice = ind_full.iloc[s_i:e_i].reset_index(drop=True)
+                init_range = (s_i, e_i)
 
                 if focus_tr_obj.w_pattern is not None:
                     hi_w_obj = focus_tr_obj.w_pattern
                     st.markdown(
                         f'<div class="spot-banner">'
-                        f"<b>📐 W 底結構特寫</b>｜"
-                        f"左腳 L1：<b>{hi_w_obj.l1_date} ({hi_w_obj.l1_low:.1f})</b> → "
-                        f"頸線：<b>{hi_w_obj.neckline:.1f}</b> → "
-                        f"右腳 L2：<b>{hi_w_obj.l2_date} ({hi_w_obj.l2_low:.1f})</b><br>"
-                        f"🚀 隔日買進：<b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
-                        f"出場：<b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
-                        f"含稅費淨報酬：<b>{focus_tr_obj.net_return_pct:+.2f}%</b>（{focus_tr_obj.exit_reason}）"
+                        f"<b>📐 W 底特寫</b>｜"
+                        f"L1 <b>{hi_w_obj.l1_date} ({hi_w_obj.l1_low:.1f})</b> → "
+                        f"頸線 <b>{hi_w_obj.neckline:.1f}</b> → "
+                        f"L2 <b>{hi_w_obj.l2_date} ({hi_w_obj.l2_low:.1f})</b><br>"
+                        f"買進 <b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
+                        f"出場 <b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
+                        f"淨報酬 <b>{focus_tr_obj.net_return_pct:+.2f}%</b>（{focus_tr_obj.exit_reason}）"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
@@ -398,78 +390,64 @@ with tab1:
                     st.markdown(
                         f'<div class="spot-banner">'
                         f"<b>🚀 順勢突破特寫</b>｜"
-                        f"突破 {trend_cfg.entry_lookback} 日箱頂價：<b>{hi_trend_obj.breakout_level:.1f}</b>（量比 {hi_trend_obj.vol_ratio}x）｜"
-                        f"進場時 {trend_cfg.exit_lookback} 日防守價：<b>{hi_trend_obj.defense_low:.1f}</b><br>"
-                        f"▲ 隔日買進：<b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
-                        f"▼ 出場：<b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
-                        f"含稅費淨報酬：<b>{focus_tr_obj.net_return_pct:+.2f}%</b>（{focus_tr_obj.exit_reason}）"
+                        f"箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b>（量比 {hi_trend_obj.vol_ratio}x）｜"
+                        f"防守 <b>{hi_trend_obj.defense_low:.1f}</b><br>"
+                        f"買進 <b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
+                        f"出場 <b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
+                        f"淨報酬 <b>{focus_tr_obj.net_return_pct:+.2f}%</b>（{focus_tr_obj.exit_reason}）"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
 
             elif mode_type == "forming_w":
                 hi_w_obj = mode_payload
-                s_i = max(0, hi_w_obj.l1_idx - 10)
-                df_slice = df_single.iloc[s_i:].reset_index(drop=True)
-                ind_slice = ind_full.iloc[s_i:].reset_index(drop=True)
+                init_range = (max(0, hi_w_obj.l1_idx - 10), n_total - 1)
                 st.markdown(
                     f'<div class="spot-banner">'
-                    f"<b>👀 成形中 W 底觀察</b>｜左腳 L1：<b>{hi_w_obj.l1_date} ({hi_w_obj.l1_low:.1f})</b> ｜ "
-                    f"右腳 L2：<b>{hi_w_obj.l2_date} ({hi_w_obj.l2_low:.1f})</b> ｜ "
-                    f"待突破頸線：<b>{hi_w_obj.neckline:.1f}</b>"
+                    f"<b>👀 成形中 W 底</b>｜L1 <b>{hi_w_obj.l1_date} ({hi_w_obj.l1_low:.1f})</b> ｜ "
+                    f"L2 <b>{hi_w_obj.l2_date} ({hi_w_obj.l2_low:.1f})</b> ｜ "
+                    f"待突破頸線 <b>{hi_w_obj.neckline:.1f}</b>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
 
             elif mode_type == "near_trend":
                 hi_trend_obj = mode_payload
-                s_i = max(0, hi_trend_obj.lookback_start_idx - 10)
-                df_slice = df_single.iloc[s_i:].reset_index(drop=True)
-                ind_slice = ind_full.iloc[s_i:].reset_index(drop=True)
+                init_range = (max(0, hi_trend_obj.lookback_start_idx - 10), n_total - 1)
                 st.markdown(
                     f'<div class="spot-banner">'
-                    f"<b>👀 多頭蓄勢觀察</b>｜最新收盤：<b>{hi_trend_obj.signal_close:.1f}</b> ｜ "
-                    f"待突破 {trend_cfg.entry_lookback} 日箱頂：<b>{hi_trend_obj.breakout_level:.1f}</b> ｜ "
-                    f"防守支撐：<b>{hi_trend_obj.defense_low:.1f}</b>"
+                    f"<b>👀 多頭蓄勢</b>｜收盤 <b>{hi_trend_obj.signal_close:.1f}</b> ｜ "
+                    f"待突破箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b> ｜ "
+                    f"防守 <b>{hi_trend_obj.defense_low:.1f}</b>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
 
             else:
                 bars_n = int(mode_payload)
-                df_slice = df_single.tail(bars_n).reset_index(drop=True)
-                ind_slice = ind_full.tail(bars_n).reset_index(drop=True)
+                init_range = (max(0, n_total - bars_n), n_total - 1)
 
-            fig_k = plot_kline_chart(
-                df_view=df_slice,
-                title=f"{get_display_label(target_code)}（顯示 {len(df_slice)} 根日K）",
+            render_kline_chart(
+                df_full=df_single,
+                title=get_display_label(target_code),
                 strategy_type=strategy_type,
                 w_patterns=res["patterns"] if hi_w_obj is None else None,
                 highlight_w=hi_w_obj,
-                trend_ind_view=ind_slice,
+                trend_ind_full=ind_full,
                 highlight_trend=hi_trend_obj,
                 trades=trades_list if focus_tr_obj is None else None,
                 focus_trade=focus_tr_obj,
-                enable_touch_zoom=enable_zoom,
+                initial_range_idx=init_range,
                 trend_ma_label=f"MA{trend_cfg.trend_ma_period}",
                 exit_lookback_label=trend_cfg.exit_lookback,
+                chart_height=390,
             )
-            st.plotly_chart(
-                fig_k,
-                use_container_width=True,
-                config={"displayModeBar": enable_zoom, "scrollZoom": enable_zoom},
-            )
+            st.caption("👆 手機單指左右滑動看歷史、雙指縮放、長按看單日價量；點圖表上方按鈕可一鍵切換視野。")
 
             with st.expander("📈 查看完整期間資金曲線 vs. 買進持有", expanded=False):
-                fig_eq = plot_equity_and_drawdown(
+                render_equity_chart(
                     res["equity_df"],
-                    title=f"{get_display_label(target_code)} 資金淨值與水下回撤",
-                    enable_touch_zoom=enable_zoom,
-                )
-                st.plotly_chart(
-                    fig_eq,
-                    use_container_width=True,
-                    config={"displayModeBar": False},
+                    title=f"{get_display_label(target_code)} 資金淨值與回撤",
                 )
 
             st.markdown("#### 📋 歷史交易明細")
@@ -581,32 +559,32 @@ with tab2:
             sig_obj = sig_lookup_cached.get(lookup_key)
 
             if not full_prev_df.empty and sig_obj is not None:
+                n_prev = len(full_prev_df)
                 if strategy_type == "w_bottom":
                     s_idx = max(0, sig_obj.l1_idx - 10)
-                    sub_df = full_prev_df.iloc[s_idx:].reset_index(drop=True)
-                    fig_p = plot_kline_chart(
-                        df_view=sub_df,
-                        title=f"{get_display_label(p_code)} — W 底特寫（頸線 {sig_obj.neckline:.1f}）",
+                    render_kline_chart(
+                        df_full=full_prev_df,
+                        title=f"{get_display_label(p_code)}（頸線 {sig_obj.neckline:.1f}）",
                         strategy_type="w_bottom",
                         highlight_w=sig_obj,
+                        initial_range_idx=(s_idx, n_prev - 1),
+                        chart_height=380,
                     )
                 else:
                     ind_p = compute_trend_indicators(full_prev_df, trend_cfg)
                     s_idx = max(0, sig_obj.lookback_start_idx - 12)
-                    sub_df = full_prev_df.iloc[s_idx:].reset_index(drop=True)
-                    sub_ind = ind_p.iloc[s_idx:].reset_index(drop=True)
-                    fig_p = plot_kline_chart(
-                        df_view=sub_df,
-                        title=f"{get_display_label(p_code)} — 順勢突破特寫（箱頂 {sig_obj.breakout_level:.1f}）",
+                    render_kline_chart(
+                        df_full=full_prev_df,
+                        title=f"{get_display_label(p_code)}（箱頂 {sig_obj.breakout_level:.1f}）",
                         strategy_type="trend",
-                        trend_ind_view=sub_ind,
+                        trend_ind_full=ind_p,
                         highlight_trend=sig_obj,
+                        initial_range_idx=(s_idx, n_prev - 1),
                         trend_ma_label=f"MA{trend_cfg.trend_ma_period}",
                         exit_lookback_label=trend_cfg.exit_lookback,
+                        chart_height=380,
                     )
-                st.plotly_chart(
-                    fig_p, use_container_width=True, config={"displayModeBar": False}
-                )
+                st.caption("👆 手機可單指左右滑動、雙指縮放、長按看單日價量。")
 
 # ==============================================================================
 # Tab 3: 多股股票池統計回測
@@ -667,11 +645,8 @@ with tab3:
         )
 
         if not pres["equity_df"].empty:
-            fig_port = plot_equity_and_drawdown(
+            render_equity_chart(
                 pres["equity_df"], title=f"投資組合淨值曲線（最多同時持倉 {max_positions} 檔）"
-            )
-            st.plotly_chart(
-                fig_port, use_container_width=True, config={"displayModeBar": False}
             )
 
         st.markdown("#### 🏆 各檔標的表現排行")

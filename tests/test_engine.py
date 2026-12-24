@@ -1,4 +1,4 @@
-"""自動化驗證測試：驗證「順勢突破做多」與「W底突破做多」雙策略嚴格無未來函數、圖表特寫渲染與盤後掃描器。"""
+"""自動化驗證測試：驗證雙策略嚴格無未來函數、TradingView Lightweight Charts HTML 產出與盤後掃描器。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from backtester import BacktestConfig, run_portfolio_backtest, simulate_stock_trades
-from charts import plot_equity_and_drawdown, plot_kline_chart
+from charts import build_equity_html, build_kline_html
 from data_loader import load_stock_data
 from patterns.trend_breakout import (
     TrendBreakoutConfig,
@@ -67,51 +67,51 @@ def test_w_bottom_causality():
 
 
 def test_dual_strategies_and_charts_on_real_stocks():
-    df_2330 = load_stock_data("2330", start_date="2022-01-01")
-    df_2412 = load_stock_data("2412", start_date="2022-01-01")  # 電信防禦股
+    df_2454 = load_stock_data("2454", start_date="2022-01-01")
+    df_2412 = load_stock_data("2412", start_date="2022-01-01")
     df_0050 = load_stock_data("0050", start_date="2022-01-01")
-    assert not df_2330.empty and not df_2412.empty and not df_0050.empty
+    assert not df_2454.empty and not df_2412.empty and not df_0050.empty
 
-    # 1. 驗證「順勢突破追蹤（純做多）」因果無未來函數
     t_cfg = TrendBreakoutConfig(entry_lookback=20, exit_lookback=10, use_ma_filter=True)
-    t_sigs, _ = detect_trend_breakouts(df_2330, t_cfg)
-    assert len(t_sigs) > 0, "2330 順勢突破應至少有歷史多頭訊號"
+    t_sigs, _ = detect_trend_breakouts(df_2454, t_cfg)
+    assert len(t_sigs) > 0
     for sig in t_sigs[:5]:
-        sub_df = df_2330.iloc[: sig.signal_idx + 1].reset_index(drop=True)
+        sub_df = df_2454.iloc[: sig.signal_idx + 1].reset_index(drop=True)
         sub_sigs, _ = detect_trend_breakouts(sub_df, t_cfg)
         assert any(
             s.signal_date == sig.signal_date and abs(s.breakout_level - sig.breakout_level) < 1e-6
             for s in sub_sigs
         ), f"順勢突破未來函數檢查失敗於 {sig.signal_date}"
 
-    # 2. 驗證雙策略回測、單筆特寫切片與手機 K 線圖渲染無誤
     w_cfg = WBottomConfig()
+    ind_full = compute_trend_indicators(df_2454, t_cfg)
     for stype in ("trend", "w_bottom"):
         bt_cfg = BacktestConfig(strategy_type=stype)
-        res = simulate_stock_trades("2330", df_2330, w_cfg, bt_cfg, trend_config=t_cfg)
+        res = simulate_stock_trades("2454", df_2454, w_cfg, bt_cfg, trend_config=t_cfg)
         assert not res["equity_df"].empty
-        fig_eq = plot_equity_and_drawdown(res["equity_df"])
-        assert len(fig_eq.data) >= 2
+
+        eq_html = build_equity_html(res["equity_df"], title="Test Equity")
+        assert "LightweightCharts" in eq_html and "eq-wrap" in eq_html
 
         if res["trades"]:
             tr = res["trades"][-1]
-            s_i, e_i = tr.focus_slice_bounds(len(df_2330))
-            df_slice = df_2330.iloc[s_i:e_i].reset_index(drop=True)
-            ind_slice = compute_trend_indicators(df_2330, t_cfg).iloc[s_i:e_i].reset_index(drop=True)
-            fig_k = plot_kline_chart(
-                df_view=df_slice,
-                title="Test Spotlight",
+            s_i, e_i = tr.focus_slice_bounds(len(df_2454))
+            k_html = build_kline_html(
+                df_full=df_2454,
+                title="2454 聯發科",
                 strategy_type=stype,
                 highlight_w=tr.w_pattern,
-                trend_ind_view=ind_slice,
+                trend_ind_full=ind_full,
                 highlight_trend=tr.trend_signal,
                 focus_trade=tr,
+                initial_range_idx=(s_i, e_i),
             )
-            assert len(fig_k.data) >= 3
+            assert "LightweightCharts" in k_html and "focusRange" in k_html
+            assert "setMarkers" in k_html and "createPriceLine" in k_html
+            assert "vertTouchDrag: false" in k_html
 
-        # 驗證投資組合與盤後掃描
         port = run_portfolio_backtest(
-            {"2330": df_2330, "2412": df_2412, "0050": df_0050},
+            {"2454": df_2454, "2412": df_2412, "0050": df_0050},
             w_cfg,
             bt_cfg,
             trend_config=t_cfg,
@@ -120,7 +120,7 @@ def test_dual_strategies_and_charts_on_real_stocks():
         assert not port["equity_df"].empty
 
         b_df, w_df, _ = scan_daily_signals(
-            {"2330": df_2330, "2412": df_2412, "0050": df_0050},
+            {"2454": df_2454, "2412": df_2412, "0050": df_0050},
             w_cfg,
             strategy_type=stype,
             trend_config=t_cfg,
@@ -134,4 +134,4 @@ if __name__ == "__main__":
     test_w_bottom_causality()
     print("[PASS] W 底嚴格無未來函數截斷測試通過")
     test_dual_strategies_and_charts_on_real_stocks()
-    print("[PASS] 順勢突破(純做多) + W底 雙策略回測、手機特寫 K 線標註與盤後掃描測試全部通過")
+    print("[PASS] TradingView Lightweight Charts HTML、雙策略回測與掃描測試全部通過")

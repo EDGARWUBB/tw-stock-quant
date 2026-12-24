@@ -1,602 +1,1021 @@
 """
-手機友善（Mobile-First）Plotly K 線圖與資金曲線模組：
-- 針對單筆特寫模式自動縮放 Y 軸上下邊界，並以高對比文字標籤（Annotation 方塊）直接指明：
-  「左腳 L1」、「右腳 L2」、「頸線」、「箱頂突破線」、「防守線」、「買進」、「出場」。
-- 價格軸置於右側（符合看盤 App 習慣）、極小化左右留白、支援觸控鎖定防誤觸滑動。
+手機優先 TradingView Lightweight Charts（v4.2.1）互動圖表模組。
+
+改用原生 Canvas 金融圖表引擎（免額外 pip 套件、免工具列遮擋）：
+- 手機單指左右滑動歷史 K 線、雙指流暢縮放時間軸、Y 軸自動緊貼畫面高低價。
+- 垂直滑動保留給網頁捲動（vertTouchDrag: false），滑動網頁不卡在圖表裡。
+- 獨立 HTML 標題列 + 即時十字線 OHLC 數值列 + 精簡色點圖例，徹底解決標題/圖例/按鈕重疊。
+- 精巧不遮蔽 K 棒的標記（L1 / 頸 / L2 / 突破 / 買 / 賣）與右側價軸水平虛線標籤。
 """
 
 from __future__ import annotations
 
-from typing import List, Optional
+import html
+import json
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import streamlit.components.v1 as components
 
 from backtester import TradeRecord
 from patterns.trend_breakout import TrendSignal
 from patterns.w_bottom import WBottomPattern
 
 
-def _short_date_ticks(dates_series: pd.Series, max_ticks: int = 5):
-    """產生不重疊的精簡日期刻度（手機螢幕最多顯示 5~6 個刻度）。"""
-    n = len(dates_series)
-    if n == 0:
-        return [], []
-    idxs = np.linspace(0, n - 1, num=min(max_ticks, n), dtype=int)
-    vals = [str(dates_series.iloc[i]) for i in idxs]
-    # 若同年內顯示 YY/MM/DD 節省寬度
-    texts = [v[2:].replace("-", "/") for v in vals]
-    return vals, texts
+_LWC_PRIMARY_CDN = (
+    "https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
+)
+_LWC_FALLBACK_CDN = (
+    "https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
+)
 
 
-def plot_kline_chart(
-    df_view: pd.DataFrame,
+def _clean_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return round(f, 2)
+
+
+def _short_date(d: str) -> str:
+    s = str(d)
+    if len(s) >= 10:
+        return s[2:10].replace("-", "/")
+    return s
+
+
+def build_kline_html(
+    df_full: pd.DataFrame,
     title: str,
     strategy_type: str = "trend",
     w_patterns: Optional[List[WBottomPattern]] = None,
     highlight_w: Optional[WBottomPattern] = None,
-    trend_ind_view: Optional[pd.DataFrame] = None,
+    trend_ind_full: Optional[pd.DataFrame] = None,
     highlight_trend: Optional[TrendSignal] = None,
     trades: Optional[List[TradeRecord]] = None,
     focus_trade: Optional[TradeRecord] = None,
-    enable_touch_zoom: bool = False,
+    initial_range_idx: Optional[Tuple[int, int]] = None,
     trend_ma_label: str = "MA60",
     exit_lookback_label: int = 10,
-) -> go.Figure:
+    chart_height: int = 380,
+) -> str:
     """
-    繪製手機與電腦皆清晰易讀的 K 線 + 成交量圖。
-    當傳入 focus_trade / highlight_w / highlight_trend（或 K 線根數 <= 130）時，自動開啟高對比文字標籤標註。
+    建構自包含的 TradingView Lightweight Charts K 線圖 HTML。
+    傳入完整歷史 df_full 與 initial_range_idx，開啟時自動放大到指定區間，
+    使用者仍可隨時在手機上雙指縮放與左右滑動檢視全部歷史！
     """
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.03,
-        row_heights=[0.76, 0.24],
-    )
+    if df_full is None or df_full.empty:
+        return "<div style='padding:24px;text-align:center;color:#64748b;'>無圖表資料</div>"
 
-    if df_view is None or df_view.empty:
-        return fig
+    df = df_full.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+    n = len(df)
+    dates_list = df["date"].astype(str).tolist()
+    date_to_idx = {d: i for i, d in enumerate(dates_list)}
 
-    dates = df_view["date"].astype(str).reset_index(drop=True)
-    visible_date_set = set(dates.tolist())
-    is_zoomed_view = len(df_view) <= 135
-
-    # 1. 台股紅漲綠跌 K 線（加粗邊線讓手機螢幕更銳利）
-    fig.add_trace(
-        go.Candlestick(
-            x=dates,
-            open=df_view["open"],
-            high=df_view["high"],
-            low=df_view["low"],
-            close=df_view["close"],
-            name="日K",
-            increasing_line_color="#ef4444",
-            increasing_fillcolor="#ef4444",
-            decreasing_line_color="#10b981",
-            decreasing_fillcolor="#10b981",
-            increasing_line_width=1.4,
-            decreasing_line_width=1.4,
-        ),
-        row=1,
-        col=1,
-    )
-
-    # 2. 依策略疊加均線與通道線
-    if strategy_type == "trend" and trend_ind_view is not None and not trend_ind_view.empty:
-        t_dates = trend_ind_view["date"].astype(str)
-        if "upper_channel" in trend_ind_view.columns:
-            fig.add_trace(
-                go.Scatter(
-                    x=t_dates,
-                    y=trend_ind_view["upper_channel"],
-                    mode="lines",
-                    name="箱頂突破線",
-                    line=dict(color="#9333ea", width=2.0, dash="dot", shape="hv"),
-                ),
-                row=1,
-                col=1,
-            )
-        if "exit_channel" in trend_ind_view.columns:
-            fig.add_trace(
-                go.Scatter(
-                    x=t_dates,
-                    y=trend_ind_view["exit_channel"],
-                    mode="lines",
-                    name=f"{exit_lookback_label}日防守線",
-                    line=dict(color="#0d9488", width=1.8, dash="dash", shape="hv"),
-                ),
-                row=1,
-                col=1,
-            )
-        if "ma_trend" in trend_ind_view.columns:
-            fig.add_trace(
-                go.Scatter(
-                    x=t_dates,
-                    y=trend_ind_view["ma_trend"],
-                    mode="lines",
-                    name=trend_ma_label,
-                    line=dict(color="#2563eb", width=1.7),
-                    opacity=0.85,
-                ),
-                row=1,
-                col=1,
-            )
-    else:
-        ma20 = df_view["close"].rolling(20, min_periods=5).mean()
-        fig.add_trace(
-            go.Scatter(
-                x=dates,
-                y=ma20,
-                mode="lines",
-                name="MA20",
-                line=dict(color="#f59e0b", width=1.5),
-                opacity=0.8,
-            ),
-            row=1,
-            col=1,
+    candles = []
+    volumes = []
+    for row in df.itertuples(index=False):
+        o = _clean_float(row.open)
+        h = _clean_float(row.high)
+        l_val = _clean_float(row.low)
+        c = _clean_float(row.close)
+        v = _clean_float(row.volume) or 0.0
+        if None in (o, h, l_val, c):
+            continue
+        d = str(row.date)
+        candles.append({"time": d, "open": o, "high": h, "low": l_val, "close": c})
+        is_up = c >= o
+        volumes.append(
+            {
+                "time": d,
+                "value": v,
+                "color": "rgba(239, 68, 68, 0.45)" if is_up else "rgba(16, 185, 129, 0.45)",
+            }
         )
 
-    # 3. 成交量柱狀圖
-    vol_colors = [
-        "#ef4444" if c >= o else "#10b981"
-        for o, c in zip(df_view["open"], df_view["close"])
-    ]
-    fig.add_trace(
-        go.Bar(
-            x=dates,
-            y=df_view["volume"],
-            name="成交量",
-            marker_color=vol_colors,
-            opacity=0.65,
-            showlegend=False,
-        ),
-        row=2,
-        col=1,
-    )
+    # 指標線（趨勢通道 + MA 或 MA20）
+    lines_payload: List[Dict[str, Any]] = []
+    legend_items: List[Tuple[str, str, bool]] = []  # (color, label, dashed)
 
-    # 輔助收集需要完整包進 Y 軸視野的關鍵價位
-    extra_y_points: List[float] = []
+    if strategy_type == "trend" and trend_ind_full is not None and not trend_ind_full.empty:
+        ind = trend_ind_full.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
 
-    # 4. W 底結構繪製與醒目文字標籤
+        def _extract_line(col: str) -> List[Dict[str, Any]]:
+            if col not in ind.columns:
+                return []
+            pts = []
+            for d_str, val in zip(ind["date"].astype(str), ind[col]):
+                fv = _clean_float(val)
+                if fv is not None and d_str in date_to_idx:
+                    pts.append({"time": d_str, "value": fv})
+            return pts
+
+        upper_pts = _extract_line("upper_channel")
+        exit_pts = _extract_line("exit_channel")
+        ma_pts = _extract_line("ma_trend")
+
+        if upper_pts:
+            lines_payload.append(
+                {
+                    "id": "upper",
+                    "data": upper_pts,
+                    "color": "#9333ea",
+                    "lineWidth": 1.5,
+                    "lineStyle": 2,  # Dashed
+                    "lineType": 1,   # WithSteps (水平階梯線，符合突破箱頂定義)
+                }
+            )
+            legend_items.append(("#9333ea", "箱頂線", True))
+        if exit_pts:
+            lines_payload.append(
+                {
+                    "id": "exit",
+                    "data": exit_pts,
+                    "color": "#0d9488",
+                    "lineWidth": 1.5,
+                    "lineStyle": 2,
+                    "lineType": 1,
+                }
+            )
+            legend_items.append(("#0d9488", f"{exit_lookback_label}日防守", True))
+        if ma_pts:
+            lines_payload.append(
+                {
+                    "id": "ma",
+                    "data": ma_pts,
+                    "color": "#2563eb",
+                    "lineWidth": 1.6,
+                    "lineStyle": 0,
+                    "lineType": 0,
+                }
+            )
+            legend_items.append(("#2563eb", trend_ma_label, False))
+    else:
+        ma20_series = df["close"].rolling(20, min_periods=5).mean()
+        ma20_pts = []
+        for d_str, val in zip(dates_list, ma20_series):
+            fv = _clean_float(val)
+            if fv is not None:
+                ma20_pts.append({"time": d_str, "value": fv})
+        if ma20_pts:
+            lines_payload.append(
+                {
+                    "id": "ma20",
+                    "data": ma20_pts,
+                    "color": "#f59e0b",
+                    "lineWidth": 1.6,
+                    "lineStyle": 0,
+                    "lineType": 0,
+                }
+            )
+            legend_items.append(("#f59e0b", "MA20", False))
+
+    # 水平參考線（PriceLines，標籤精巧停靠在右側價格軸，絕不遮擋 K 棒）
+    price_lines: List[Dict[str, Any]] = []
+    markers: List[Dict[str, Any]] = []
+    w_overlay_lines: List[Dict[str, Any]] = []
+
+    # W 底折線與標記
     active_w_list: List[WBottomPattern] = []
     if highlight_w is not None:
         active_w_list = [highlight_w]
     elif w_patterns:
-        active_w_list = [
-            p
-            for p in w_patterns
-            if (p.l1_date in visible_date_set or p.l2_date in visible_date_set or (p.breakout_date in visible_date_set))
-        ]
+        active_w_list = w_patterns
 
-    for idx, pat in enumerate(active_w_list):
-        show_leg = idx == 0
-        end_date = (
-            pat.breakout_date
-            if (pat.breakout_date and pat.breakout_date in visible_date_set)
-            else str(dates.iloc[-1])
-        )
-        end_price = (
-            pat.breakout_close
-            if (pat.breakout_date and pat.breakout_close and pat.breakout_date in visible_date_set)
-            else float(df_view["close"].iloc[-1])
-        )
+    if active_w_list:
+        legend_items.append(("#2563eb", "W底折線", False))
 
-        # W 底半透明底色區塊，讓整個雙底範圍一眼就能辨識
-        x0_rect = pat.l1_date if pat.l1_date in visible_date_set else str(dates.iloc[0])
-        fig.add_shape(
-            type="rect",
-            x0=x0_rect,
-            x1=end_date,
-            y0=min(pat.l1_low, pat.l2_low),
-            y1=pat.neckline,
-            fillcolor="rgba(147, 51, 234, 0.08)",
-            line=dict(width=0),
-            row=1,
-            col=1,
-        )
-
-        # W 底粗折線 (左腳 -> 頸線高點 -> 右腳 -> 突破/目前)
-        pts_x, pts_y = [], []
-        for dx, dy in [
-            (pat.l1_date, pat.l1_low),
-            (pat.peak_date, pat.neckline),
-            (pat.l2_date, pat.l2_low),
-            (end_date, end_price),
+    for pat in active_w_list:
+        pts_map: Dict[str, float] = {}
+        for d_str, p_val in [
+            (pat.l1_date, _clean_float(pat.l1_low)),
+            (pat.peak_date, _clean_float(pat.neckline)),
+            (pat.l2_date, _clean_float(pat.l2_low)),
         ]:
-            if dx in visible_date_set:
-                pts_x.append(dx)
-                pts_y.append(dy)
-                extra_y_points.append(dy)
+            if d_str in date_to_idx and p_val is not None:
+                pts_map[d_str] = p_val
+        if pat.breakout_date and pat.breakout_close and pat.breakout_date in date_to_idx:
+            bc = _clean_float(pat.breakout_close)
+            if bc is not None:
+                pts_map[pat.breakout_date] = bc
 
-        if len(pts_x) >= 2:
-            fig.add_trace(
-                go.Scatter(
-                    x=pts_x,
-                    y=pts_y,
-                    mode="lines+markers",
-                    name="W底輪廓" if show_leg else f"W底#{idx+1}",
-                    showlegend=show_leg,
-                    line=dict(color="#2563eb", width=3.2),
-                    marker=dict(
-                        size=9,
-                        color="#1d4ed8",
-                        line=dict(width=1.8, color="#ffffff"),
-                    ),
-                ),
-                row=1,
-                col=1,
+        if len(pts_map) >= 2:
+            sorted_pts = [
+                {"time": k, "value": pts_map[k]}
+                for k in sorted(pts_map.keys())
+            ]
+            w_overlay_lines.append(
+                {
+                    "data": sorted_pts,
+                    "color": "#2563eb",
+                    "lineWidth": 2.4 if highlight_w is not None else 1.8,
+                }
             )
 
-        # 鮮明紫色水平頸線
-        fig.add_trace(
-            go.Scatter(
-                x=[x0_rect, end_date],
-                y=[pat.neckline, pat.neckline],
-                mode="lines",
-                name="頸線" if show_leg else f"頸線#{idx+1}",
-                showlegend=show_leg,
-                line=dict(color="#9333ea", width=2.5, dash="dash"),
-            ),
-            row=1,
-            col=1,
-        )
-        extra_y_points.append(pat.neckline)
+        # 精巧標記（只有 highlight_w 或數量少時顯示文字，避免擁擠）
+        show_lbl = highlight_w is not None or len(active_w_list) <= 5
+        if pat.l1_date in date_to_idx:
+            markers.append(
+                {
+                    "time": pat.l1_date,
+                    "position": "belowBar",
+                    "color": "#2563eb",
+                    "shape": "circle",
+                    "text": f"L1 {pat.l1_low:.0f}" if highlight_w is not None else "L1",
+                    "sortKey": (date_to_idx[pat.l1_date], 1),
+                }
+            )
+        if pat.l2_date in date_to_idx:
+            markers.append(
+                {
+                    "time": pat.l2_date,
+                    "position": "belowBar",
+                    "color": "#2563eb",
+                    "shape": "circle",
+                    "text": f"L2 {pat.l2_low:.0f}" if highlight_w is not None else "L2",
+                    "sortKey": (date_to_idx[pat.l2_date], 2),
+                }
+            )
+        if pat.peak_date in date_to_idx and show_lbl:
+            markers.append(
+                {
+                    "time": pat.peak_date,
+                    "position": "aboveBar",
+                    "color": "#9333ea",
+                    "shape": "circle",
+                    "text": f"頸 {pat.neckline:.0f}" if highlight_w is not None else "頸",
+                    "sortKey": (date_to_idx[pat.peak_date], 0),
+                }
+            )
 
-        # 特寫模式下（或只顯示 1~2 個型態時）加上超清楚文字標籤方塊！
-        if highlight_w is not None or (is_zoomed_view and len(active_w_list) <= 2):
-            if pat.l1_date in visible_date_set:
-                fig.add_annotation(
-                    x=pat.l1_date,
-                    y=pat.l1_low,
-                    text=f"<b>左腳 L1</b><br>{pat.l1_low:.1f}",
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowsize=1,
-                    arrowwidth=1.8,
-                    arrowcolor="#1d4ed8",
-                    ax=0,
-                    ay=36,
-                    bgcolor="#1e40af",
-                    bordercolor="#93c5fd",
-                    borderwidth=1,
-                    borderpad=3,
-                    font=dict(color="#ffffff", size=11),
-                    row=1,
-                    col=1,
-                )
-            if pat.l2_date in visible_date_set:
-                fig.add_annotation(
-                    x=pat.l2_date,
-                    y=pat.l2_low,
-                    text=f"<b>右腳 L2</b><br>{pat.l2_low:.1f}",
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowsize=1,
-                    arrowwidth=1.8,
-                    arrowcolor="#1d4ed8",
-                    ax=0,
-                    ay=36,
-                    bgcolor="#1e40af",
-                    bordercolor="#93c5fd",
-                    borderwidth=1,
-                    borderpad=3,
-                    font=dict(color="#ffffff", size=11),
-                    row=1,
-                    col=1,
-                )
-            if pat.peak_date in visible_date_set:
-                fig.add_annotation(
-                    x=pat.peak_date,
-                    y=pat.neckline,
-                    text=f"<b>頸線 {pat.neckline:.1f}</b>",
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowsize=1,
-                    arrowwidth=1.8,
-                    arrowcolor="#9333ea",
-                    ax=0,
-                    ay=-34,
-                    bgcolor="#7e22ce",
-                    bordercolor="#e9d5ff",
-                    borderwidth=1,
-                    borderpad=3,
-                    font=dict(color="#ffffff", size=11),
-                    row=1,
-                    col=1,
-                )
+    if highlight_w is not None:
+        neck_v = _clean_float(highlight_w.neckline)
+        l2_v = _clean_float(highlight_w.l2_low)
+        if neck_v is not None:
+            price_lines.append(
+                {
+                    "price": neck_v,
+                    "color": "#9333ea",
+                    "lineWidth": 1.5,
+                    "lineStyle": 2,
+                    "title": "頸線",
+                }
+            )
+        if l2_v is not None:
+            price_lines.append(
+                {
+                    "price": l2_v,
+                    "color": "#2563eb",
+                    "lineWidth": 1.2,
+                    "lineStyle": 3,
+                    "title": "右腳",
+                }
+            )
 
-    # 5. 順勢突破箱型高亮與文字標籤（當檢視單筆順勢突破或盤後預覽時）
+    # 順勢突破箱頂參考線與突破標記
     active_trend_sig = highlight_trend or (
         focus_trade.trend_signal if (focus_trade and focus_trade.trend_signal) else None
     )
     if active_trend_sig is not None:
-        bx0 = (
-            active_trend_sig.lookback_start_date
-            if active_trend_sig.lookback_start_date in visible_date_set
-            else str(dates.iloc[0])
-        )
-        bx1 = (
-            active_trend_sig.signal_date
-            if active_trend_sig.signal_date in visible_date_set
-            else str(dates.iloc[-1])
-        )
-        fig.add_shape(
-            type="rect",
-            x0=bx0,
-            x1=bx1,
-            y0=active_trend_sig.box_low,
-            y1=active_trend_sig.breakout_level,
-            fillcolor="rgba(147, 51, 234, 0.09)",
-            line=dict(color="rgba(147, 51, 234, 0.45)", width=1.2, dash="dot"),
-            row=1,
-            col=1,
-        )
-        extra_y_points.extend([active_trend_sig.box_low, active_trend_sig.breakout_level])
-        if active_trend_sig.signal_date in visible_date_set:
-            lbl_prefix = "突破箱頂" if active_trend_sig.status == "triggered" else "箱頂壓力"
-            fig.add_annotation(
-                x=active_trend_sig.signal_date,
-                y=active_trend_sig.breakout_level,
-                text=f"<b>{lbl_prefix}</b><br>{active_trend_sig.breakout_level:.1f}",
-                showarrow=True,
-                arrowhead=2,
-                arrowwidth=1.8,
-                arrowcolor="#7e22ce",
-                ax=-20,
-                ay=-34,
-                bgcolor="#7e22ce",
-                bordercolor="#e9d5ff",
-                borderwidth=1,
-                borderpad=3,
-                font=dict(color="#ffffff", size=11),
-                row=1,
-                col=1,
+        brk_v = _clean_float(active_trend_sig.breakout_level)
+        def_v = _clean_float(active_trend_sig.defense_low)
+        if brk_v is not None:
+            price_lines.append(
+                {
+                    "price": brk_v,
+                    "color": "#9333ea",
+                    "lineWidth": 1.5,
+                    "lineStyle": 2,
+                    "title": "箱頂",
+                }
+            )
+        if def_v is not None and focus_trade is None:
+            price_lines.append(
+                {
+                    "price": def_v,
+                    "color": "#0d9488",
+                    "lineWidth": 1.2,
+                    "lineStyle": 2,
+                    "title": "防守",
+                }
+            )
+        if active_trend_sig.signal_date in date_to_idx:
+            is_trig = active_trend_sig.status == "triggered"
+            markers.append(
+                {
+                    "time": active_trend_sig.signal_date,
+                    "position": "aboveBar",
+                    "color": "#9333ea",
+                    "shape": "circle",
+                    "text": "突破" if is_trig else "壓力",
+                    "sortKey": (date_to_idx[active_trend_sig.signal_date], 0),
+                }
             )
 
-    # 6. 買進與賣出點標記
+    # 買賣進出場標記（清爽小箭頭 + 簡短文字，不遮擋 K 棒本體）
     visible_trades: List[TradeRecord] = []
     if focus_trade is not None:
         visible_trades = [focus_trade]
     elif trades:
-        visible_trades = [
-            t
-            for t in trades
-            if (t.entry_date in visible_date_set or t.exit_date in visible_date_set)
-        ]
+        visible_trades = trades
 
     if visible_trades:
-        buy_pts = [(t.entry_date, t.entry_price, t) for t in visible_trades if t.entry_date in visible_date_set]
-        sell_pts = [(t.exit_date, t.exit_price, t) for t in visible_trades if t.exit_date in visible_date_set]
+        legend_items.append(("#f97316", "買進", False))
+        legend_items.append(("#0ea5e9", "出場", False))
 
-        if buy_pts:
-            fig.add_trace(
-                go.Scatter(
-                    x=[p[0] for p in buy_pts],
-                    y=[p[1] for p in buy_pts],
-                    mode="markers",
-                    name="買進",
-                    marker=dict(
-                        symbol="triangle-up",
-                        size=14,
-                        color="#f97316",
-                        line=dict(width=1.5, color="#ffffff"),
-                    ),
-                    hovertemplate="買進日: %{x}<br>進場價: %{y:.2f}<extra></extra>",
-                ),
-                row=1,
-                col=1,
+    for tr in visible_trades:
+        if tr.entry_date in date_to_idx:
+            markers.append(
+                {
+                    "time": tr.entry_date,
+                    "position": "belowBar",
+                    "color": "#f97316",
+                    "shape": "arrowUp",
+                    "text": "買" if focus_trade is None else f"買 {tr.entry_price:.0f}",
+                    "sortKey": (date_to_idx[tr.entry_date], 3),
+                }
+            )
+        if tr.exit_date in date_to_idx:
+            exit_color = "#10b981" if tr.net_return_pct > 0 else "#dc2626"
+            exit_txt = (
+                f"{'持倉' if tr.is_open else '出'} {tr.net_return_pct:+.1f}%"
+                if focus_trade is not None
+                else "出"
+            )
+            markers.append(
+                {
+                    "time": tr.exit_date,
+                    "position": "aboveBar",
+                    "color": exit_color,
+                    "shape": "arrowDown",
+                    "text": exit_txt,
+                    "sortKey": (date_to_idx[tr.exit_date], 4),
+                }
             )
 
-        if sell_pts:
-            fig.add_trace(
-                go.Scatter(
-                    x=[p[0] for p in sell_pts],
-                    y=[p[1] for p in sell_pts],
-                    mode="markers",
-                    name="出場",
-                    marker=dict(
-                        symbol="triangle-down",
-                        size=14,
-                        color="#06b6d4",
-                        line=dict(width=1.5, color="#ffffff"),
-                    ),
-                    hovertemplate="出場日: %{x}<br>出場價: %{y:.2f}<extra></extra>",
-                ),
-                row=1,
-                col=1,
+    # 若聚焦單筆交易，補上乾淨的右側價軸虛線（進場 / 出場價）
+    if focus_trade is not None:
+        en_v = _clean_float(focus_trade.entry_price)
+        ex_v = _clean_float(focus_trade.exit_price)
+        if en_v is not None:
+            price_lines.append(
+                {
+                    "price": en_v,
+                    "color": "#f97316",
+                    "lineWidth": 1.0,
+                    "lineStyle": 3,
+                    "title": "買",
+                }
+            )
+        if ex_v is not None and ex_v != en_v:
+            price_lines.append(
+                {
+                    "price": ex_v,
+                    "color": "#10b981" if focus_trade.net_return_pct > 0 else "#dc2626",
+                    "lineWidth": 1.0,
+                    "lineStyle": 3,
+                    "title": "出",
+                }
             )
 
-        # 單筆交易特寫時，直接貼上「買進價」與「出場報酬%」膠囊標籤
-        if focus_trade is not None:
-            if focus_trade.entry_date in visible_date_set:
-                fig.add_annotation(
-                    x=focus_trade.entry_date,
-                    y=focus_trade.entry_price,
-                    text=f"<b>▲ 買進 {focus_trade.entry_price:.1f}</b>",
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowwidth=1.8,
-                    arrowcolor="#ea580c",
-                    ax=14,
-                    ay=34,
-                    bgcolor="#ea580c",
-                    bordercolor="#fed7aa",
-                    borderwidth=1,
-                    borderpad=3,
-                    font=dict(color="#ffffff", size=11),
-                    row=1,
-                    col=1,
-                )
-            if focus_trade.exit_date in visible_date_set:
-                is_win = focus_trade.net_return_pct > 0
-                bg_exit = "#059669" if is_win else "#dc2626"
-                lbl_state = "持倉估值" if focus_trade.is_open else "▼ 出場"
-                fig.add_annotation(
-                    x=focus_trade.exit_date,
-                    y=focus_trade.exit_price,
-                    text=f"<b>{lbl_state} {focus_trade.exit_price:.1f}</b><br>({focus_trade.net_return_pct:+.1f}%)",
-                    showarrow=True,
-                    arrowhead=2,
-                    arrowwidth=1.8,
-                    arrowcolor=bg_exit,
-                    ax=-12,
-                    ay=-38,
-                    bgcolor=bg_exit,
-                    bordercolor="#ffffff",
-                    borderwidth=1,
-                    borderpad=3,
-                    font=dict(color="#ffffff", size=11),
-                    row=1,
-                    col=1,
-                )
+    # Lightweight Charts 強制要求 markers 依時間遞增排序
+    markers.sort(key=lambda m: m["sortKey"])
+    clean_markers = [
+        {k: v for k, v in m.items() if k != "sortKey"} for m in markers
+    ]
 
-    # 7. 自動緊貼可見區間 Y 軸並預留上下 16% 空間給文字標籤（避免壓縮或切邊）
-    y_low = float(df_view["low"].min())
-    y_high = float(df_view["high"].max())
-    if extra_y_points:
-        y_low = min(y_low, min(extra_y_points))
-        y_high = max(y_high, max(extra_y_points))
-    span = max(y_high - y_low, y_high * 0.04)
-    y_range = [max(0.0, y_low - span * 0.17), y_high + span * 0.19]
+    # 計算預設放大區間（Logical Range，讓使用者一打開就看到聚焦的圖形，同時可自由滑出看全部歷史）
+    if initial_range_idx is not None:
+        r_from = max(0, int(initial_range_idx[0]))
+        r_to = min(n - 1, int(initial_range_idx[1]))
+    else:
+        r_from = max(0, n - 75)
+        r_to = n - 1
+    # 右側留 4 根空白緩衝讓最後標記與價軸不會貼死邊緣
+    focus_range = {"from": r_from - 2, "to": r_to + 4}
 
-    tick_vals, tick_texts = _short_date_ticks(dates, max_ticks=5)
-    fixed_axis = not enable_touch_zoom
-
-    fig.update_layout(
-        title=dict(text=title, font=dict(size=14), x=0.01, y=0.98),
-        height=470,
-        margin=dict(l=6, r=52, t=52, b=26),
-        xaxis_rangeslider_visible=False,
-        dragmode="pan" if enable_touch_zoom else False,
-        hovermode="x unified",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="left",
-            x=0,
-            font=dict(size=11),
-        ),
+    # 最新一日預設 OHLC 顯示
+    last_bar = candles[-1]
+    default_ohlc_text = (
+        f"{_short_date(last_bar['time'])}  "
+        f"開 {last_bar['open']:g}  高 {last_bar['high']:g}  低 {last_bar['low']:g}  收 {last_bar['close']:g}"
     )
 
-    fig.update_xaxes(
-        type="category",
-        tickmode="array",
-        tickvals=tick_vals,
-        ticktext=tick_texts,
-        tickangle=0,
-        fixedrange=fixed_axis,
-        row=1,
-        col=1,
-    )
-    fig.update_xaxes(
-        type="category",
-        tickmode="array",
-        tickvals=tick_vals,
-        ticktext=tick_texts,
-        tickangle=0,
-        fixedrange=fixed_axis,
-        row=2,
-        col=1,
-    )
-    fig.update_yaxes(
-        range=y_range,
-        side="right",
-        fixedrange=fixed_axis,
-        tickfont=dict(size=11),
-        row=1,
-        col=1,
-    )
-    fig.update_yaxes(
-        side="right",
-        fixedrange=fixed_axis,
-        showticklabels=False,
-        row=2,
-        col=1,
+    legend_html = "".join(
+        f'<span class="lg-item">'
+        f'<span class="lg-dot" style="background:{color};{"border-top:2px dashed " + color + ";background:transparent;height:0;border-radius:0;width:12px;" if dashed else ""}"></span>'
+        f"{html.escape(label)}"
+        f"</span>"
+        for color, label, dashed in legend_items
     )
 
-    return fig
+    payload = {
+        "candles": candles,
+        "volumes": volumes,
+        "lines": lines_payload,
+        "wLines": w_overlay_lines,
+        "markers": clean_markers,
+        "priceLines": price_lines,
+        "focusRange": focus_range,
+        "totalBars": n,
+        "chartHeight": chart_height,
+        "defaultOhlc": default_ohlc_text,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    safe_title = html.escape(title)
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: transparent;
+    color: #0f172a;
+    overflow: hidden;
+  }}
+  .card {{
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    overflow: hidden;
+  }}
+  .hdr {{
+    padding: 8px 10px 6px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    background: #f8fafc;
+  }}
+  .hdr-top {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+  .hdr-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .btn-group {{
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }}
+  .zbtn {{
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }}
+  .zbtn:active, .zbtn.active {{
+    background: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
+  }}
+  .ohlc-bar {{
+    font-size: 11px;
+    color: #475569;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-height: 16px;
+  }}
+  .lg-row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    margin-top: 4px;
+  }}
+  .lg-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: #475569;
+  }}
+  .lg-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    display: inline-block;
+  }}
+  #chart-wrap {{
+    position: relative;
+    width: 100%;
+    height: {chart_height}px;
+    touch-action: pan-y;
+  }}
+  .fallback-msg {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: {chart_height}px;
+    color: #64748b;
+    font-size: 13px;
+    padding: 16px;
+    text-align: center;
+  }}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="hdr">
+    <div class="hdr-top">
+      <div class="hdr-title">{safe_title}</div>
+      <div class="btn-group">
+        <button class="zbtn active" data-mode="focus">聚焦</button>
+        <button class="zbtn" data-mode="65">3月</button>
+        <button class="zbtn" data-mode="130">6月</button>
+        <button class="zbtn" data-mode="250">1年</button>
+        <button class="zbtn" data-mode="all">全覽</button>
+      </div>
+    </div>
+    <div class="ohlc-bar" id="ohlc-bar">{html.escape(default_ohlc_text)}</div>
+    <div class="lg-row">{legend_html}</div>
+  </div>
+  <div id="chart-wrap"></div>
+</div>
+
+<script>
+(function() {{
+  const DATA = {payload_json};
+
+  function loadScript(src, onOk, onErr) {{
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = onOk;
+    s.onerror = onErr;
+    document.head.appendChild(s);
+  }}
+
+  function init() {{
+    const container = document.getElementById('chart-wrap');
+    const ohlcBar = document.getElementById('ohlc-bar');
+    if (!window.LightweightCharts) {{
+      container.innerHTML = '<div class="fallback-msg">圖表套件載入失敗，請檢查網路連線後重新整理頁面。</div>';
+      return;
+    }}
+
+    const chart = LightweightCharts.createChart(container, {{
+      width: container.clientWidth,
+      height: DATA.chartHeight,
+      layout: {{
+        background: {{ type: 'solid', color: '#ffffff' }},
+        textColor: '#334155',
+        fontSize: 11,
+      }},
+      grid: {{
+        vertLines: {{ color: '#f1f5f9' }},
+        horzLines: {{ color: '#f1f5f9' }},
+      }},
+      crosshair: {{
+        mode: LightweightCharts.CrosshairMode.Normal,
+        vertLine: {{ color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' }},
+        horzLine: {{ color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' }},
+      }},
+      rightPriceScale: {{
+        borderColor: '#e2e8f0',
+        autoScale: true,
+        scaleMargins: {{ top: 0.14, bottom: 0.25 }},
+      }},
+      timeScale: {{
+        borderColor: '#e2e8f0',
+        timeVisible: false,
+        rightOffset: 4,
+        barSpacing: 8,
+        minBarSpacing: 1.5,
+      }},
+      handleScroll: {{
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: false,
+      }},
+      handleScale: {{
+        axisPressedMouseMove: true,
+        mouseWheel: true,
+        pinch: true,
+      }},
+    }});
+
+    // 成交量放在底部 20% 獨立比例尺
+    const volSeries = chart.addHistogramSeries({{
+      priceFormat: {{ type: 'volume' }},
+      priceScaleId: 'vol',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    }});
+    chart.priceScale('vol').applyOptions({{
+      scaleMargins: {{ top: 0.80, bottom: 0.0 }},
+    }});
+    volSeries.setData(DATA.volumes);
+
+    // K 線本體（台股紅漲綠跌）
+    const candleSeries = chart.addCandlestickSeries({{
+      upColor: '#ef4444',
+      downColor: '#10b981',
+      borderUpColor: '#ef4444',
+      borderDownColor: '#10b981',
+      wickUpColor: '#ef4444',
+      wickDownColor: '#10b981',
+    }});
+    candleSeries.setData(DATA.candles);
+
+    // 指標線（均線 / 箱頂線 / 防守線）
+    for (const ln of DATA.lines) {{
+      const s = chart.addLineSeries({{
+        color: ln.color,
+        lineWidth: ln.lineWidth,
+        lineStyle: ln.lineStyle,
+        lineType: ln.lineType || 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        crosshairMarkerVisible: false,
+      }});
+      s.setData(ln.data);
+    }}
+
+    // W 底折線
+    for (const wl of DATA.wLines) {{
+      const s = chart.addLineSeries({{
+        color: wl.color,
+        lineWidth: wl.lineWidth,
+        lineStyle: 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        crosshairMarkerVisible: false,
+      }});
+      s.setData(wl.data);
+    }}
+
+    // 關鍵水平價位虛線（標籤停靠右側價格軸）
+    for (const pl of DATA.priceLines) {{
+      candleSeries.createPriceLine({{
+        price: pl.price,
+        color: pl.color,
+        lineWidth: pl.lineWidth,
+        lineStyle: pl.lineStyle,
+        axisLabelVisible: true,
+        title: pl.title,
+      }});
+    }}
+
+    // 精巧事件標記
+    if (DATA.markers && DATA.markers.length > 0) {{
+      candleSeries.setMarkers(DATA.markers);
+    }}
+
+    function shortD(t) {{
+      if (typeof t === 'string' && t.length >= 10) return t.slice(2, 10).replace(/-/g, '/');
+      return String(t);
+    }}
+
+    function fmtNum(v) {{
+      return Number.isInteger(v) ? String(v) : Number(v).toFixed(1).replace(/\\.0$/, '');
+    }}
+
+    // 十字線移動即時更新頂部價量列
+    chart.subscribeCrosshairMove((param) => {{
+      if (!param || !param.time || !param.seriesData) {{
+        ohlcBar.textContent = DATA.defaultOhlc;
+        return;
+      }}
+      const bar = param.seriesData.get(candleSeries);
+      if (!bar) {{
+        ohlcBar.textContent = DATA.defaultOhlc;
+        return;
+      }}
+      const vol = param.seriesData.get(volSeries);
+      const pct = bar.open > 0 ? ((bar.close - bar.open) / bar.open * 100) : 0;
+      const volStr = vol && vol.value ? ` 量 ${{(vol.value / 1000).toFixed(0)}}張` : '';
+      ohlcBar.textContent = `${{shortD(param.time)}} 開${{fmtNum(bar.open)}} 高${{fmtNum(bar.high)}} 低${{fmtNum(bar.low)}} 收${{fmtNum(bar.close)}} (${{pct >= 0 ? '+' : ''}}${{pct.toFixed(1)}}%)${{volStr}}`;
+    }});
+
+    function applyRange(mode) {{
+      const n = DATA.totalBars;
+      if (mode === 'focus') {{
+        chart.timeScale().setVisibleLogicalRange(DATA.focusRange);
+      }} else if (mode === 'all') {{
+        chart.timeScale().fitContent();
+      }} else {{
+        const bars = parseInt(mode, 10);
+        chart.timeScale().setVisibleLogicalRange({{
+          from: Math.max(-2, n - bars),
+          to: n + 3,
+        }});
+      }}
+    }}
+
+    applyRange('focus');
+
+    // 頂部一鍵縮放按鈕
+    const btns = document.querySelectorAll('.zbtn');
+    btns.forEach((btn) => {{
+      btn.addEventListener('click', () => {{
+        btns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        applyRange(btn.getAttribute('data-mode'));
+      }});
+    }});
+
+    // 自動響應手機旋轉或寬度變化
+    if (window.ResizeObserver) {{
+      new ResizeObserver(() => {{
+        const w = container.clientWidth;
+        if (w > 0) chart.applyOptions({{ width: w }});
+      }}).observe(container);
+    }}
+  }}
+
+  if (window.LightweightCharts) {{
+    init();
+  }} else {{
+    loadScript('{_LWC_PRIMARY_CDN}', init, () => {{
+      loadScript('{_LWC_FALLBACK_CDN}', init, init);
+    }});
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
 
 
-def plot_equity_and_drawdown(
+def build_equity_html(
     equity_df: pd.DataFrame,
     title: str = "策略資金曲線與回撤",
-    enable_touch_zoom: bool = False,
-) -> go.Figure:
-    """手機友善緊湊版資金曲線與水下回撤圖（價格軸置右、支援防誤觸滾動）。"""
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.66, 0.34],
-    )
-
+    chart_height: int = 290,
+) -> str:
+    """建構手機友善 TradingView Lightweight Charts 資金淨值與回撤圖 HTML。"""
     if equity_df is None or equity_df.empty:
-        return fig
+        return "<div style='padding:20px;text-align:center;color:#64748b;'>無資金曲線資料</div>"
 
-    dates = pd.to_datetime(equity_df["date"])
-    fixed_axis = not enable_touch_zoom
+    df = equity_df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+    eq_data = []
+    bm_data = []
+    dd_data = []
+    has_bm = "benchmark_equity" in df.columns
 
-    fig.add_trace(
-        go.Scatter(
-            x=dates,
-            y=equity_df["equity"],
-            mode="lines",
-            name="策略淨值",
-            line=dict(color="#2563eb", width=2.2),
-        ),
-        row=1,
-        col=1,
+    for row in df.itertuples(index=False):
+        d = str(row.date)
+        ev = _clean_float(row.equity)
+        dv = _clean_float(row.drawdown_pct)
+        if ev is not None:
+            eq_data.append({"time": d, "value": ev})
+        if dv is not None:
+            dd_data.append({"time": d, "value": dv})
+        if has_bm:
+            bv = _clean_float(row.benchmark_equity)
+            if bv is not None:
+                bm_data.append({"time": d, "value": bv})
+
+    payload = {
+        "eq": eq_data,
+        "bm": bm_data,
+        "dd": dd_data,
+        "chartHeight": chart_height,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    safe_title = html.escape(title)
+    bm_legend = (
+        '<span class="lg-item"><span class="lg-dot" style="background:#94a3b8;"></span>買進持有</span>'
+        if bm_data
+        else ""
     )
 
-    if "benchmark_equity" in equity_df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=dates,
-                y=equity_df["benchmark_equity"],
-                mode="lines",
-                name="買進持有",
-                line=dict(color="#94a3b8", width=1.5, dash="dot"),
-            ),
-            row=1,
-            col=1,
-        )
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: transparent;
+    color: #0f172a;
+    overflow: hidden;
+  }}
+  .card {{
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    overflow: hidden;
+  }}
+  .hdr {{
+    padding: 8px 10px 6px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    background: #f8fafc;
+  }}
+  .hdr-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+  }}
+  .lg-row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 3px;
+  }}
+  .lg-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: #475569;
+  }}
+  .lg-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    display: inline-block;
+  }}
+  #eq-wrap {{
+    width: 100%;
+    height: {chart_height}px;
+    touch-action: pan-y;
+  }}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="hdr">
+    <div class="hdr-title">{safe_title}</div>
+    <div class="lg-row">
+      <span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>策略淨值</span>
+      {bm_legend}
+      <span class="lg-item"><span class="lg-dot" style="background:#ef4444;"></span>回撤(%)</span>
+    </div>
+  </div>
+  <div id="eq-wrap"></div>
+</div>
+<script>
+(function() {{
+  const DATA = {payload_json};
+  function loadScript(src, onOk, onErr) {{
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = onOk;
+    s.onerror = onErr;
+    document.head.appendChild(s);
+  }}
+  function init() {{
+    const container = document.getElementById('eq-wrap');
+    if (!window.LightweightCharts) return;
+    const chart = LightweightCharts.createChart(container, {{
+      width: container.clientWidth,
+      height: DATA.chartHeight,
+      layout: {{
+        background: {{ type: 'solid', color: '#ffffff' }},
+        textColor: '#334155',
+        fontSize: 11,
+      }},
+      grid: {{
+        vertLines: {{ color: '#f1f5f9' }},
+        horzLines: {{ color: '#f1f5f9' }},
+      }},
+      rightPriceScale: {{
+        borderColor: '#e2e8f0',
+        scaleMargins: {{ top: 0.08, bottom: 0.30 }},
+      }},
+      timeScale: {{
+        borderColor: '#e2e8f0',
+        timeVisible: false,
+      }},
+      handleScroll: {{
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: false,
+      }},
+      handleScale: {{
+        mouseWheel: true,
+        pinch: true,
+      }},
+    }});
 
-    fig.add_trace(
-        go.Scatter(
-            x=dates,
-            y=equity_df["drawdown_pct"],
-            mode="lines",
-            name="回撤(%)",
-            fill="tozeroy",
-            line=dict(color="#ef4444", width=1.4),
-            fillcolor="rgba(239, 68, 68, 0.22)",
-        ),
-        row=2,
-        col=1,
-    )
+    const ddSeries = chart.addAreaSeries({{
+      priceScaleId: 'dd',
+      lineColor: 'rgba(239, 68, 68, 0.75)',
+      topColor: 'rgba(239, 68, 68, 0.02)',
+      bottomColor: 'rgba(239, 68, 68, 0.22)',
+      lineWidth: 1.2,
+      lastValueVisible: false,
+      priceLineVisible: false,
+    }});
+    chart.priceScale('dd').applyOptions({{
+      scaleMargins: {{ top: 0.74, bottom: 0.0 }},
+    }});
+    ddSeries.setData(DATA.dd);
 
-    fig.update_layout(
-        title=dict(text=title, font=dict(size=14), x=0.01),
-        height=370,
-        margin=dict(l=8, r=54, t=48, b=26),
-        dragmode="pan" if enable_touch_zoom else False,
-        hovermode="x unified",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="left",
-            x=0,
-            font=dict(size=11),
-        ),
+    if (DATA.bm && DATA.bm.length > 0) {{
+      const bmSeries = chart.addLineSeries({{
+        color: '#94a3b8',
+        lineWidth: 1.4,
+        lineStyle: 2,
+        lastValueVisible: false,
+        priceLineVisible: false,
+      }});
+      bmSeries.setData(DATA.bm);
+    }}
+
+    const eqSeries = chart.addLineSeries({{
+      color: '#2563eb',
+      lineWidth: 2.2,
+      lastValueVisible: true,
+      priceLineVisible: false,
+    }});
+    eqSeries.setData(DATA.eq);
+    chart.timeScale().fitContent();
+
+    if (window.ResizeObserver) {{
+      new ResizeObserver(() => {{
+        const w = container.clientWidth;
+        if (w > 0) chart.applyOptions({{ width: w }});
+      }}).observe(container);
+    }}
+  }}
+  if (window.LightweightCharts) {{
+    init();
+  }} else {{
+    loadScript('{_LWC_PRIMARY_CDN}', init, () => {{
+      loadScript('{_LWC_FALLBACK_CDN}', init, init);
+    }});
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def render_kline_chart(
+    df_full: pd.DataFrame,
+    title: str,
+    strategy_type: str = "trend",
+    w_patterns: Optional[List[WBottomPattern]] = None,
+    highlight_w: Optional[WBottomPattern] = None,
+    trend_ind_full: Optional[pd.DataFrame] = None,
+    highlight_trend: Optional[TrendSignal] = None,
+    trades: Optional[List[TradeRecord]] = None,
+    focus_trade: Optional[TradeRecord] = None,
+    initial_range_idx: Optional[Tuple[int, int]] = None,
+    trend_ma_label: str = "MA60",
+    exit_lookback_label: int = 10,
+    chart_height: int = 380,
+) -> None:
+    """在 Streamlit 中渲染手機友善 TradingView Lightweight Charts K 線圖。"""
+    html_str = build_kline_html(
+        df_full=df_full,
+        title=title,
+        strategy_type=strategy_type,
+        w_patterns=w_patterns,
+        highlight_w=highlight_w,
+        trend_ind_full=trend_ind_full,
+        highlight_trend=highlight_trend,
+        trades=trades,
+        focus_trade=focus_trade,
+        initial_range_idx=initial_range_idx,
+        trend_ma_label=trend_ma_label,
+        exit_lookback_label=exit_lookback_label,
+        chart_height=chart_height,
     )
-    fig.update_xaxes(fixedrange=fixed_axis, row=1, col=1)
-    fig.update_xaxes(fixedrange=fixed_axis, row=2, col=1)
-    fig.update_yaxes(side="right", fixedrange=fixed_axis, tickfont=dict(size=11), row=1, col=1)
-    fig.update_yaxes(side="right", fixedrange=fixed_axis, tickfont=dict(size=11), row=2, col=1)
-    return fig
+    # 預留標題列高度（約 82px）避免 iframe 裁切或出現內部捲軸
+    components.html(html_str, height=chart_height + 92, scrolling=False)
+
+
+def render_equity_chart(
+    equity_df: pd.DataFrame,
+    title: str = "策略資金曲線與回撤",
+    chart_height: int = 290,
+) -> None:
+    """在 Streamlit 中渲染手機友善 TradingView Lightweight Charts 資金淨值圖。"""
+    html_str = build_equity_html(
+        equity_df=equity_df,
+        title=title,
+        chart_height=chart_height,
+    )
+    components.html(html_str, height=chart_height + 64, scrolling=False)
