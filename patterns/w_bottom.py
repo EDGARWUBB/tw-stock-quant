@@ -88,8 +88,10 @@ def detect_w_bottoms(
     volumes = df["volume"].to_numpy(dtype=float)
 
     vol_s = pd.Series(volumes)
+    # shift(1) 比較截至昨日為止的過去 N 日均量，不將突破當日爆量算入分母
     vol_ma = (
-        vol_s.rolling(window=config.vol_ma_period, min_periods=min(5, config.vol_ma_period))
+        vol_s.shift(1)
+        .rolling(window=config.vol_ma_period, min_periods=min(5, config.vol_ma_period))
         .mean()
         .to_numpy()
     )

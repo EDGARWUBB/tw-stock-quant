@@ -45,7 +45,7 @@ class BacktestConfig:
     max_hold_days: int = 50             # 最長持有交易日數
     # 順勢突破專屬出場
     use_box_reentry_stop: bool = True   # 假突破停損：收盤跌回箱頂下方 X% 視為突破失敗出場
-    box_reentry_stop_pct: float = 2.5   # 跌回箱頂下方幅度 (%)，預設 2.5%
+    box_reentry_stop_pct: float = 5.0   # 跌回箱頂下方幅度 (%)，網格驗證最佳預設 5.0%
     use_channel_exit: bool = True       # 跌破過去 M 日最低價平倉出場（海龜通道出場）
     # W 底專屬出場
     use_foot_stop: bool = True          # 跌破右腳低點 L2 停損
@@ -77,6 +77,22 @@ class TradeRecord:
     w_pattern: Optional[WBottomPattern] = None
     trend_signal: Optional[TrendSignal] = None
 
+    def priority_score(self) -> float:
+        """
+        同日多檔訊號競爭有限倉位時的優先度評分（越高越優先進場）：
+        - 箱型突破：優先選「突破量比大」且「箱型壓縮最緊密（箱幅小）」的強勢股。
+        - W 底突破：優先選「突破量比大」且「雙腳對稱度高」的標的。
+        """
+        if self.trend_signal is not None:
+            vol_r = float(self.trend_signal.vol_ratio or 1.0)
+            tight_bonus = max(0.0, (25.0 - float(self.trend_signal.box_height_pct)) * 0.08)
+            return vol_r + tight_bonus
+        if self.w_pattern is not None:
+            vol_r = float(self.w_pattern.breakout_vol_ratio or 1.0)
+            sym_bonus = max(0.0, (8.0 - abs(float(self.w_pattern.foot_diff_pct))) * 0.1)
+            return vol_r + sym_bonus
+        return 1.0
+
     def focus_slice_bounds(self, total_bars: int) -> Tuple[int, int]:
         """計算手機版「單筆交易特寫圖」的最佳前後截取範圍（約 45~90 根 K 線，清晰不擁擠）。"""
         if self.w_pattern is not None:
@@ -89,6 +105,51 @@ class TradeRecord:
         end = min(total_bars, self.exit_idx + 10)
         # 若持倉天數極長（例如大波段抱了 120 天），仍完整涵蓋進出場，但前端仍遠比 1700 根清晰
         return start, max(start + 20, end)
+
+
+def _resolve_sell_execution(
+    trigger_idx: int,
+    trigger_reason: str,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    n: int,
+) -> Tuple[int, float, str, bool]:
+    """
+    處理出場執行與台股「開盤一字跌停鎖死賣不掉」順延邏輯：
+    - 訊號於第 trigger_idx 日收盤確認後，預設於第 j = trigger_idx + 1 日開盤賣出。
+    - 若第 j 日開盤跌幅 <= -9.5% 且全日最高 == 最低（一字跌停鎖死無成交機會），
+      則自動順延至下一個打開跌停的交易日開盤賣出。
+    """
+    if trigger_idx + 1 >= n:
+        return trigger_idx, float(closes[trigger_idx]), f"{trigger_reason} (待隔日開盤)", True
+
+    delayed_days = 0
+    for j in range(trigger_idx + 1, n):
+        prev_c = closes[j - 1]
+        is_limit_down_locked = False
+        if prev_c > 0:
+            open_drop = (opens[j] - prev_c) / prev_c
+            if open_drop <= -0.095 and abs(highs[j] - lows[j]) < 1e-6:
+                is_limit_down_locked = True
+
+        if not is_limit_down_locked:
+            reason = (
+                f"{trigger_reason}(跌停延{delayed_days}日)"
+                if delayed_days > 0
+                else trigger_reason
+            )
+            return j, float(opens[j]), reason, False
+
+        delayed_days += 1
+
+    return (
+        n - 1,
+        float(closes[n - 1]),
+        f"{trigger_reason} (跌停鎖死待平倉)",
+        True,
+    )
 
 
 def _compute_summary_metrics(
@@ -297,16 +358,9 @@ def simulate_stock_trades(
                     trigger_reason = f"時間出場({bt_config.max_hold_days}日)"
 
                 if trigger_reason is not None:
-                    if i + 1 < n:
-                        exit_idx = i + 1
-                        raw_exit = float(opens[exit_idx])
-                        exit_reason = trigger_reason
-                        is_open = False
-                    else:
-                        exit_idx = i
-                        raw_exit = float(closes[i])
-                        exit_reason = f"{trigger_reason} (待隔日開盤)"
-                        is_open = True
+                    exit_idx, raw_exit, exit_reason, is_open = _resolve_sell_execution(
+                        i, trigger_reason, opens, highs, lows, closes, n
+                    )
                     break
 
             occupied_until_idx = exit_idx
@@ -418,16 +472,9 @@ def simulate_stock_trades(
                     trigger_reason = f"時間出場({bt_config.max_hold_days}日)"
 
                 if trigger_reason is not None:
-                    if i + 1 < n:
-                        exit_idx = i + 1
-                        raw_exit = float(opens[exit_idx])
-                        exit_reason = trigger_reason
-                        is_open = False
-                    else:
-                        exit_idx = i
-                        raw_exit = float(closes[i])
-                        exit_reason = f"{trigger_reason} (待隔日開盤)"
-                        is_open = True
+                    exit_idx, raw_exit, exit_reason, is_open = _resolve_sell_execution(
+                        i, trigger_reason, opens, highs, lows, closes, n
+                    )
                     break
 
             occupied_until_idx = exit_idx
@@ -618,7 +665,8 @@ def run_portfolio_backtest(
             }
         )
 
-    all_trades.sort(key=lambda x: (x.entry_date, x.code))
+    # 同一進場日若有多檔訊號，優先挑選「量比最強、箱幅最緊密」的標的，不再依股票代碼數字順序盲挑
+    all_trades.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
     sorted_dates = sorted(all_dates_set)
 
     if not sorted_dates:

@@ -148,11 +148,11 @@ with h_c3:
         min_turnover_m_filter = 50  # 自動保留成交值 >= 5,000 萬高價股
 
         if strategy_type == "trend":
-            entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, 20, 5)
-            max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 20, 1))
-            vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
-            box_reentry_stop_pct = st.slider("🛡️ 假突破停損：跌回箱頂 (%)", 1.0, 6.0, 2.5, 0.5)
-            exit_lookback = st.slider("💰 波段停利：跌破近 M 日低點", 5, 30, 10, 1)
+            entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, 40, 5)
+            max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 15, 1))
+            vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.5, 0.1)
+            box_reentry_stop_pct = st.slider("🛡️ 假突破停損：跌回箱頂 (%)", 1.0, 7.0, 5.0, 0.5)
+            exit_lookback = st.slider("💰 波段停利：跌破近 M 日低點", 5, 30, 20, 1)
             st.caption("🔒 已內建：真橫盤防斜坡、站上 MA60 季線、隔日跳空 >5% 或離箱頂 >10% 不追高、高點回落 12% 鎖利、最大 -7% 硬停損。")
 
             use_vol_filter = vol_multiplier > 1.0
@@ -178,10 +178,10 @@ with h_c3:
             use_foot_stop, use_target_tp = True, True
             trailing_stop_pct = 10.0
             use_time_stop = True
-            entry_lookback, exit_lookback, use_ma_filter = 20, 10, True
+            entry_lookback, exit_lookback, use_ma_filter = 40, 20, True
             trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
-            use_box_tightness_filter, max_box_height_pct = True, 20.0
-            use_box_reentry_stop, box_reentry_stop_pct = True, 2.5
+            use_box_tightness_filter, max_box_height_pct = True, 15.0
+            use_box_reentry_stop, box_reentry_stop_pct = True, 5.0
 
         with st.expander("📅 回測區間 & 帳務設定", expanded=False):
             dc1, dc2 = st.columns(2)

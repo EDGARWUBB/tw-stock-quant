@@ -183,7 +183,14 @@ def test_failed_breakout_box_reentry_stop():
         )
 
     df = pd.DataFrame(rows)
-    tc = TrendBreakoutConfig(entry_lookback=20, exit_lookback=10, use_ma_filter=True, trend_ma_period=60)
+    tc = TrendBreakoutConfig(
+        entry_lookback=20,
+        exit_lookback=10,
+        max_box_height_pct=20.0,
+        vol_multiplier=1.5,
+        use_ma_filter=True,
+        trend_ma_period=60,
+    )
     bc = BacktestConfig(
         strategy_type="trend",
         use_box_reentry_stop=True,
@@ -192,7 +199,31 @@ def test_failed_breakout_box_reentry_stop():
     )
     res = simulate_stock_trades("2330", df, WBottomConfig(), bc, trend_config=tc)
     assert len(res["trades"]) == 1
+    # 驗證 .shift(1) 量比精準度：過去 20 日均量 1,500,000，突破日 3,000,000 -> 精準 2.00 倍！
+    assert abs(res["trades"][0].trend_signal.vol_ratio - 2.00) < 1e-6
     assert "跌回箱型停損" in res["trades"][0].exit_reason
+
+    # 測試一字跌停鎖死延後出場：第 68 天觸發停損後，將第 69 天設為 -10% 一字跌停鎖死，必須延後至第 70 天才賣出！
+    df_ld = df.copy()
+    ld_px = round(float(df_ld.loc[68, "close"]) * 0.90, 2)
+    df_ld.loc[69, ["open", "high", "low", "close"]] = ld_px
+    res_ld = simulate_stock_trades("2330", df_ld, WBottomConfig(), bc, trend_config=tc)
+    assert len(res_ld["trades"]) == 1
+    assert res_ld["trades"][0].exit_idx == 70
+    assert "跌停延1日" in res_ld["trades"][0].exit_reason
+
+    # 測試投資組合同日多檔訊號強弱排序：max_positions=1 時，代碼較大的強勢爆量股 (9901, 量比 4.0x) 必須優先於代碼較小的普通股 (1101, 量比 2.0x)
+    df_strong = df.copy()
+    df_strong.loc[66, "volume"] = 6_000_000.0  # 量比 4.0x > 2.0x
+    port_rank = run_portfolio_backtest(
+        {"1101": df, "9901": df_strong},
+        WBottomConfig(),
+        bc,
+        trend_config=tc,
+        max_positions=1,
+    )
+    assert len(port_rank["portfolio_trades"]) >= 1
+    assert port_rank["portfolio_trades"][0].code == "9901", "同日訊號應優先買進量比最強／箱型最緊標的，而非代碼較小者"
 
     # 測試 2：暴衝假箱型（箱底 100 -> 箱頂 200，箱幅 +100% > 25%）必須被真箱型濾網踢掉
     rocket_rows = []

@@ -19,17 +19,17 @@ import pandas as pd
 
 @dataclass
 class TrendBreakoutConfig:
-    entry_lookback: int = 20               # 突破過去 N 日最高價進場（海龜經典 20 日）
-    exit_lookback: int = 10                # 跌破過去 M 日最低價平倉出場（海龜經典 10 日）
+    entry_lookback: int = 40               # 突破過去 N 日最高價進場（網格驗證跨期穩定預設 40 日）
+    exit_lookback: int = 20                # 跌破過去 M 日最低價平倉出場（跨期穩定預設 20 日）
     use_ma_filter: bool = True             # 是否啟用季線／長均線多頭濾網
     trend_ma_period: int = 60              # 多頭趨勢均線週期（預設 60 日季線）
     require_ma_alignment: bool = True      # 是否要求 MA20 >= 長均線（多頭排列）
     use_vol_filter: bool = True            # 是否啟用突破量能放大濾網
     vol_ma_period: int = 20                # 均量週期
-    vol_multiplier: float = 1.3            # 突破當日量 / 均量 倍數門檻
+    vol_multiplier: float = 1.5            # 突破當日量 / 過去20日均量 倍數門檻（預設 1.5x）
     # 真箱型收斂與橫盤度濾網（排除暴衝假箱型與「每天漲1%連漲N天」的單邊斜坡股）
     use_box_tightness_filter: bool = True
-    max_box_height_pct: float = 20.0       # (箱頂 - 箱底) / 箱底 上限 (%)，預設 20%
+    max_box_height_pct: float = 15.0       # (箱頂 - 箱底) / 箱底 上限 (%)，預設 15%
     use_horizontal_filter: bool = True     # 檢查真橫盤（箱頂需提前熟成 + 前後段均價不得為單邊斜坡）
     max_box_drift_ratio: float = 0.60      # 箱內前後 1/3 均價位移佔箱高上限（斜坡股約 0.75~0.95 會被剔除）
     # 當下歷史流動性濾網（排除過去無量冷門期）
@@ -69,8 +69,10 @@ def compute_trend_indicators(
     out["exit_channel"] = out["low"].shift(1).rolling(window=m_out, min_periods=m_out).min()
     out["ma20"] = out["close"].rolling(window=20, min_periods=20).mean()
     out["ma_trend"] = out["close"].rolling(window=ma_p, min_periods=ma_p).mean()
+    # shift(1) 比較「截至昨日為止的過去 20 日均量」，避免突破當日爆量把自己稀釋
     out["vol_ma"] = (
         out["volume"]
+        .shift(1)
         .rolling(window=config.vol_ma_period, min_periods=min(5, config.vol_ma_period))
         .mean()
     )
