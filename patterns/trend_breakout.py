@@ -27,6 +27,9 @@ class TrendBreakoutConfig:
     use_vol_filter: bool = True            # 是否啟用突破量能放大濾網
     vol_ma_period: int = 20                # 均量週期
     vol_multiplier: float = 1.3            # 突破當日量 / 均量 倍數門檻
+    # 真箱型收斂濾網（排除已暴衝一倍的假箱型）
+    use_box_tightness_filter: bool = True
+    max_box_height_pct: float = 25.0       # (箱頂 - 箱底) / 箱底 上限 (%)，預設 25%
     # 當下歷史流動性濾網（排除過去無量冷門期）
     use_liquidity_filter: bool = True
     min_avg_lots_20d: float = 1000.0       # 過去 20 日均量門檻（張，1 張 = 1,000 股）
@@ -45,6 +48,7 @@ class TrendSignal:
     vol_ratio: float
     lookback_start_idx: int
     lookback_start_date: str
+    box_height_pct: float = 0.0
     avg_lots_20d: float = 0.0
     status: str = "triggered"              # "triggered" | "near_breakout"
 
@@ -131,6 +135,13 @@ def detect_trend_breakouts(
         if not is_breakout_today:
             continue
 
+        # 真箱型振幅上限檢查：(箱頂 - 箱底) / 箱底 <= max_box_height_pct
+        b_low = float(box_lows[t]) if not np.isnan(box_lows[t]) else float(defense[t])
+        b_high = float(upper[t])
+        box_h_pct = ((b_high - b_low) / b_low * 100.0) if b_low > 0 else 999.0
+        if config.use_box_tightness_filter and box_h_pct > config.max_box_height_pct:
+            continue
+
         vol_ratio = (
             float(volumes[t] / vol_ma[t])
             if (not np.isnan(vol_ma[t]) and vol_ma[t] > 0)
@@ -146,13 +157,14 @@ def detect_trend_breakouts(
                 signal_idx=t,
                 signal_date=str(dates[t]),
                 signal_close=float(closes[t]),
-                breakout_level=float(upper[t]),
-                box_low=float(box_lows[t]) if not np.isnan(box_lows[t]) else float(defense[t]),
+                breakout_level=b_high,
+                box_low=b_low,
                 defense_low=float(defense[t]),
                 trend_ma_val=float(ma_trend[t]) if not np.isnan(ma_trend[t]) else float(closes[t]),
                 vol_ratio=round(vol_ratio, 2),
                 lookback_start_idx=start_idx,
                 lookback_start_date=str(dates[start_idx]),
+                box_height_pct=round(box_h_pct, 1),
                 avg_lots_20d=lots_now,
                 status="triggered",
             )
@@ -176,9 +188,16 @@ def detect_trend_breakouts(
             ma_ok = False
 
     already_triggered_last = any(s.signal_idx == last for s in triggered)
+    near_box_h_pct = (
+        ((next_breakout_level - recent_box_low) / recent_box_low * 100.0)
+        if recent_box_low > 0
+        else 999.0
+    )
+    box_tight_ok = (not config.use_box_tightness_filter) or (near_box_h_pct <= config.max_box_height_pct)
     if (
         liq_ok
         and ma_ok
+        and box_tight_ok
         and (not already_triggered_last)
         and next_breakout_level > 0
         and closes[last] <= next_breakout_level
@@ -200,6 +219,7 @@ def detect_trend_breakouts(
             vol_ratio=round(vol_r_last, 2),
             lookback_start_idx=recent_slice_start,
             lookback_start_date=str(dates[recent_slice_start]),
+            box_height_pct=round(near_box_h_pct, 1),
             avg_lots_20d=lots_last,
             status="near_breakout",
         )

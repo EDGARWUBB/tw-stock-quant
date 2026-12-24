@@ -62,6 +62,7 @@ def scan_daily_signals(
                     "突破日": matched_sig.signal_date,
                     "最新收盤": round(last_close, 2),
                     "箱頂突破價": round(matched_sig.breakout_level, 2),
+                    "箱幅(%)": matched_sig.box_height_pct,
                     "突破量比": matched_sig.vol_ratio,
                     "20日均量(張)": int(matched_sig.avg_lots_20d),
                 }
@@ -87,6 +88,7 @@ def scan_daily_signals(
                             "最新收盤": round(last_close, 2),
                             "箱頂突破價": round(latest_near.breakout_level, 2),
                             "距突破(%)": round(dist_pct, 2),
+                            "箱幅(%)": latest_near.box_height_pct,
                             "20日均量(張)": int(latest_near.avg_lots_20d),
                             f"{t_cfg.exit_lookback}日防守價": round(latest_near.defense_low, 2),
                             "最新日期": last_date,

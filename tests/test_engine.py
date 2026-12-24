@@ -194,6 +194,38 @@ def test_failed_breakout_box_reentry_stop():
     assert len(res["trades"]) == 1
     assert "跌回箱型停損" in res["trades"][0].exit_reason
 
+    # 測試 2：暴衝假箱型（箱底 100 -> 箱頂 200，箱幅 +100% > 25%）必須被真箱型濾網踢掉
+    rocket_rows = []
+    for i in range(70):
+        px = 100.0 + max(0, i - 45) * 5.0
+        rocket_rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": px,
+                "high": px + 1.0,
+                "low": px - 1.0,
+                "close": px,
+                "volume": 3_000_000.0,
+            }
+        )
+    rocket_df = pd.DataFrame(rocket_rows)
+    tc_tight = TrendBreakoutConfig(
+        entry_lookback=20, use_box_tightness_filter=True, max_box_height_pct=25.0
+    )
+    sigs_rocket, _ = detect_trend_breakouts(rocket_df, tc_tight)
+    assert all(s.box_height_pct <= 25.0 for s in sigs_rocket)
+
+    # 測試 3：隔日開盤跳空過高（箱頂 100，隔日開 112 -> +12% > 5%）必須跳過不追買
+    df_gap = df.copy()
+    df_gap.loc[67, "open"] = 112.0
+    df_gap.loc[67, "high"] = 113.0
+    df_gap.loc[67, "low"] = 110.0
+    bc_chase = BacktestConfig(
+        strategy_type="trend", use_chase_filter=True, max_entry_chase_pct=5.0
+    )
+    res_gap = simulate_stock_trades("2330", df_gap, WBottomConfig(), bc_chase, trend_config=tc)
+    assert res_gap["skipped_chase"] == 1 and len(res_gap["trades"]) == 0
+
 
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()

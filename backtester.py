@@ -31,7 +31,9 @@ class BacktestConfig:
     position_pct: float = 100.0         # 單股回測單筆投入比例 (%)
     fee_discount: float = 0.28          # 券商手續費折數（2.8 折填 0.28）
     slippage_pct: float = 0.1           # 單邊滑價 (%)
-    # 通用風控
+    # 通用進場保護與風控
+    use_chase_filter: bool = True       # 隔日開盤跳空過高不追買
+    max_entry_chase_pct: float = 5.0    # 隔日開盤價高於箱頂／頸線超過 X% 放棄進場
     use_pct_stop: bool = True           # 固定百分比停損
     stop_loss_pct: float = 7.0          # 固定停損幅度 (%)
     use_trailing_stop: bool = True      # 移動停損（自最高收盤回落）
@@ -197,6 +199,7 @@ def simulate_stock_trades(
     trades: List[TradeRecord] = []
     pending_latest_signals = []
     skipped_limit_up = 0
+    skipped_chase = 0
     occupied_until_idx = -1
 
     triggered_w: List[WBottomPattern] = []
@@ -226,6 +229,13 @@ def simulate_stock_trades(
                 open_jump = (raw_entry - prev_close) / prev_close
                 if open_jump >= 0.095 and abs(highs[entry_idx] - lows[entry_idx]) < 1e-6:
                     skipped_limit_up += 1
+                    continue
+
+            # 不追高跳空保護：若隔日開盤價已高出箱頂超過 max_entry_chase_pct%，放棄進場
+            if bt_config.use_chase_filter and sig.breakout_level > 0:
+                chase_pct = (raw_entry - sig.breakout_level) / sig.breakout_level * 100.0
+                if chase_pct > bt_config.max_entry_chase_pct:
+                    skipped_chase += 1
                     continue
 
             highest_close = closes[entry_idx]
@@ -336,6 +346,13 @@ def simulate_stock_trades(
                 open_jump = (raw_entry - prev_close) / prev_close
                 if open_jump >= 0.095 and abs(highs[entry_idx] - lows[entry_idx]) < 1e-6:
                     skipped_limit_up += 1
+                    continue
+
+            # W 底同樣套用隔日開盤跳空過高不追買保護
+            if bt_config.use_chase_filter and pat.neckline > 0:
+                chase_pct = (raw_entry - pat.neckline) / pat.neckline * 100.0
+                if chase_pct > bt_config.max_entry_chase_pct:
+                    skipped_chase += 1
                     continue
 
             target_price = pat.measured_target(bt_config.target_multiplier)
@@ -479,6 +496,7 @@ def simulate_stock_trades(
         "indicator_df": ind_df,
         "pending_latest_signals": pending_latest_signals,
         "skipped_limit_up": skipped_limit_up,
+        "skipped_chase": skipped_chase,
         "equity_df": equity_df,
         "metrics": metrics,
     }
