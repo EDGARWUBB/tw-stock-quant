@@ -1,4 +1,4 @@
-"""每日盤後訊號掃描器：同時支援「順勢突破追蹤（純做多）」與「W 底頸線突破（純做多）」。"""
+"""每日盤後訊號掃描器：同時支援「順勢突破追蹤（純做多）」與「W 底頸線突破（純做多）」，附 20 日均量顯示。"""
 
 from __future__ import annotations
 
@@ -21,12 +21,7 @@ def scan_daily_signals(
     stop_loss_pct: float = 7.0,
     target_multiplier: float = 1.2,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
-    """
-    掃描股票池截至最新收盤日的狀態（純做多）：
-    - 清單 A（breakout_df）：近 recent_breakout_bars 個交易日內剛觸發突破的強勢標的。
-    - 清單 B（watchlist_df）：多頭結構已成立、距離突破價／頸線在 watch_distance_pct (%) 以內的蓄勢觀察名單。
-    - signal_lookup：以 'A:{code}' 或 'B:{code}' 為 key 儲存對應訊號物件，供點擊直接繪製手機特寫 K 線圖。
-    """
+    """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股）。"""
     t_cfg = trend_config or TrendBreakoutConfig()
     breakout_rows: List[Dict] = []
     watchlist_rows: List[Dict] = []
@@ -62,6 +57,7 @@ def scan_daily_signals(
                         "最新收盤": round(last_close, 2),
                         "箱頂突破價": round(matched_sig.breakout_level, 2),
                         "突破量比": matched_sig.vol_ratio,
+                        "20日均量(張)": int(matched_sig.avg_lots_20d),
                         f"{t_cfg.exit_lookback}日防守價": round(matched_sig.defense_low, 2),
                         "參考停損價": round(suggested_stop, 2),
                     }
@@ -83,15 +79,14 @@ def scan_daily_signals(
                             "最新收盤": round(last_close, 2),
                             "箱頂突破價": round(latest_near.breakout_level, 2),
                             "距突破(%)": round(dist_pct, 2),
+                            "20日均量(張)": int(latest_near.avg_lots_20d),
                             f"{t_cfg.exit_lookback}日防守價": round(latest_near.defense_low, 2),
-                            f"MA{t_cfg.trend_ma_period}均線": round(latest_near.trend_ma_val, 2),
                             "最新日期": last_date,
                         }
                     )
                     signal_lookup[f"B:{code}"] = latest_near
 
         else:
-            # W 底頸線突破掃描
             triggered_w, forming_w = detect_w_bottoms(df, w_config)
 
             matched_pat = None
@@ -113,6 +108,7 @@ def scan_daily_signals(
                         "最新收盤": round(last_close, 2),
                         "頸線價": round(pat.neckline, 2),
                         "突破量比": pat.breakout_vol_ratio,
+                        "20日均量(張)": int(pat.avg_lots_20d),
                         "右腳支撐": round(pat.l2_low, 2),
                         "參考停損價": round(suggested_stop, 2),
                         "等幅目標": round(target_price, 2),
@@ -134,6 +130,7 @@ def scan_daily_signals(
                                 "最新收盤": round(last_close, 2),
                                 "頸線價": round(pat.neckline, 2),
                                 "距突破(%)": round(dist_to_neck_pct, 2),
+                                "20日均量(張)": int(pat.avg_lots_20d),
                                 "左腳低點": round(pat.l1_low, 2),
                                 "右腳低點": round(pat.l2_low, 2),
                                 "等幅目標": round(target_price, 2),

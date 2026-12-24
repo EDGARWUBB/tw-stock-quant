@@ -1,8 +1,8 @@
 """
-台股純做多（Long-Only）量化回測 & 每日盤後訊號系統（Mobile-First 手機友善版）。
-支援兩大純做多策略一鍵切換：
-1. 🚀 順勢突破追蹤（海龜 N 日新高突破 + 均線多頭濾網 + M 日低點通道出場）
-2. 📐 W 底（雙重底）頸線突破
+台股純做多（Long-Only）量化回測 & 全市場盤後訊號系統（Mobile-First + TradingView 圖表版）。
+支援：
+1. 兩大純做多策略：🚀 順勢突破追蹤（N日新高 + 季線多頭）｜📐 W 底（雙重底）頸線突破
+2. 全市場（上市 TWSE + 上櫃 TPEX 1,900+ 檔）動態選股池 + 自動排除無量股（單日預篩 + 突破當下 20 日均量雙重把關）
 """
 
 from __future__ import annotations
@@ -21,25 +21,25 @@ from backtester import (
     trades_to_dataframe,
 )
 from charts import render_equity_chart, render_kline_chart
-from data_loader import load_stock_data
+from data_loader import batch_load_stock_data, load_stock_data
 from patterns.trend_breakout import TrendBreakoutConfig, compute_trend_indicators
 from patterns.w_bottom import WBottomConfig
 from scanner import scan_daily_signals
 from stock_universe import (
     DEFAULT_STOCK_POOL,
     get_display_label,
+    get_liquid_market_tickers,
     normalize_code,
     parse_ticker_list,
 )
 
 st.set_page_config(
-    page_title="台股量化回測 & 盤後訊號",
+    page_title="台股量化回測 & 全市場盤後訊號",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# ---------------- 手機優先響應式 CSS 樣式 ----------------
 st.markdown(
     """
     <style>
@@ -97,7 +97,6 @@ st.markdown(
 
 
 def render_kpi_grid(items: List[tuple]):
-    """以手機 3x2 / 電腦 6x1 網格渲染績效指標，避免手機垂直無限拉長。"""
     cards_html = []
     for label, val_str, tone in items:
         cls = "pos-val" if tone == "pos" else ("neg-val" if tone == "neg" else "")
@@ -110,9 +109,9 @@ def render_kpi_grid(items: List[tuple]):
     st.markdown(f'<div class="kpi-grid">{"".join(cards_html)}</div>', unsafe_allow_html=True)
 
 
-st.markdown("### 📈 台股純做多量化回測 & 盤後訊號")
+st.markdown("### 📈 台股純做多量化回測 & 全市場盤後訊號")
 
-# ---------------- 頂部一鍵策略切換（手機不用點開側邊欄也能秒切） ----------------
+# ---------------- 頂部一鍵策略切換 ----------------
 strategy_choice = st.radio(
     "選擇純做多量化策略（絕不做空，弱勢空頭股自動觀望避開）",
     options=[
@@ -123,8 +122,8 @@ strategy_choice = st.radio(
 )
 strategy_type = "trend" if strategy_choice.startswith("🚀") else "w_bottom"
 
-# ---------------- 手機友善折疊參數面板（就地展開，免找左上角小箭頭） ----------------
-with st.expander("⚙️ 點此調整策略參數、停損停利與回測區間", expanded=False):
+# ---------------- 手機友善折疊參數面板 ----------------
+with st.expander("⚙️ 點此調整策略參數、流動性門檻（預設千張）、停損停利與回測區間", expanded=False):
     p_col1, p_col2 = st.columns(2)
     with p_col1:
         start_date_val = st.date_input(
@@ -132,6 +131,31 @@ with st.expander("⚙️ 點此調整策略參數、停損停利與回測區間"
         )
     with p_col2:
         end_date_val = st.date_input("回測結束日", value=dt.date.today())
+
+    st.markdown("**💧 流動性濾網（排除無量殭屍股 — 盤後預篩與回測「突破當下 20 日均量」同步把關）**")
+    lq1, lq2, lq3 = st.columns([1, 1.3, 1.3])
+    with lq1:
+        use_liquidity_filter = st.checkbox("啟用無量股排除濾網", value=True)
+    with lq2:
+        min_lots_filter = st.slider(
+            "最低成交量門檻 (張)",
+            min_value=100,
+            max_value=5000,
+            value=1000,
+            step=100,
+            disabled=not use_liquidity_filter,
+            help="全市場預篩看最新單日張數，回測與訊號觸發則嚴格檢查「突破當下的過去 20 日均量 ≥ 此張數」。",
+        )
+    with lq3:
+        min_turnover_m_filter = st.slider(
+            "或高價股最低成交值 (百萬)",
+            min_value=0,
+            max_value=300,
+            value=50,
+            step=10,
+            disabled=not use_liquidity_filter,
+            help="預設 50 百萬（= 5,000 萬台幣），避免千金股因張數不到 1,000 張被誤殺；若設為 0 則嚴格只看張數。",
+        )
 
     if strategy_type == "trend":
         st.markdown("**🚀 順勢突破追蹤參數（海龜通道 + 均線多頭濾網）**")
@@ -159,7 +183,6 @@ with st.expander("⚙️ 點此調整策略參數、停損停利與回測區間"
         use_channel_exit = st.checkbox(
             f"啟用跌破 {exit_lookback} 日低點平倉出場（讓大波段獲利奔跑）", value=True
         )
-        # W 底預設值佔位
         pivot_window, min_bars, max_bars = 5, 10, 60
         min_foot_diff, max_foot_diff, min_depth_pct = -3.0, 5.0, 6.0
         use_foot_stop, use_target_tp, target_multiplier = True, False, 1.2
@@ -183,7 +206,6 @@ with st.expander("⚙️ 點此調整策略參數、停損停利與回測區間"
         target_multiplier = st.slider(
             "等幅目標倍數", 0.6, 2.5, 1.2, 0.1, disabled=not use_target_tp
         )
-        # 順勢預設值佔位
         entry_lookback, exit_lookback, use_ma_filter = 20, 10, True
         trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
 
@@ -219,6 +241,9 @@ w_cfg = WBottomConfig(
     min_depth_pct=min_depth_pct,
     use_vol_filter=use_vol_filter,
     vol_multiplier=vol_multiplier,
+    use_liquidity_filter=use_liquidity_filter,
+    min_avg_lots_20d=float(min_lots_filter),
+    min_avg_turnover_m_20d=float(min_turnover_m_filter),
 )
 
 trend_cfg = TrendBreakoutConfig(
@@ -229,6 +254,9 @@ trend_cfg = TrendBreakoutConfig(
     require_ma_alignment=require_ma_align,
     use_vol_filter=use_vol_filter,
     vol_multiplier=vol_multiplier,
+    use_liquidity_filter=use_liquidity_filter,
+    min_avg_lots_20d=float(min_lots_filter),
+    min_avg_turnover_m_20d=float(min_turnover_m_filter),
 )
 
 bt_cfg = BacktestConfig(
@@ -263,18 +291,18 @@ tab1, tab2, tab3 = st.tabs(
 )
 
 # ==============================================================================
-# Tab 1: 單股特寫回測（預設自動放大最新一筆訊號，手機一眼看清腳位與突破線）
+# Tab 1: 單股特寫回測（支援全市場 1,900+ 檔上市櫃代碼與股名自動顯示）
 # ==============================================================================
 with tab1:
     col_s1, col_s2 = st.columns([1.5, 1])
     with col_s1:
-        preset_list = [f"{c} {v[0]}" for c, v in DEFAULT_STOCK_POOL.items()] + ["✏️ 自訂代碼"]
-        picked_stock = st.selectbox("選擇台股標的", options=preset_list, index=0)
+        preset_list = [f"{c} {v[0]}" for c, v in DEFAULT_STOCK_POOL.items()] + ["✏️ 輸入任意上市櫃代碼"]
+        picked_stock = st.selectbox("快速選擇常見標的", options=preset_list, index=0)
     with col_s2:
-        if picked_stock == "✏️ 自訂代碼":
-            raw_code_in = st.text_input("輸入代碼 (如 2330 / 8069)", value="2330")
+        if picked_stock == "✏️ 輸入任意上市櫃代碼":
+            raw_code_in = st.text_input("輸入全市場任意代碼 (如 3661 / 8069)", value="3661")
         else:
-            raw_code_in = st.text_input("或直接輸入任意台股代碼", value=picked_stock.split()[0])
+            raw_code_in = st.text_input("或直接改代碼查全市場個股", value=picked_stock.split()[0])
 
     target_code = normalize_code(raw_code_in)
     if target_code:
@@ -292,7 +320,6 @@ with tab1:
             m = res["metrics"]
             trades_list: List[TradeRecord] = res["trades"]
 
-            # 手機友善 3x2 緊湊 KPI 卡片網格
             render_kpi_grid(
                 [
                     ("總報酬率", f"{m['total_return_pct']:+.1f}%", "pos" if m["total_return_pct"] > 0 else ("neg" if m["total_return_pct"] < 0 else "")),
@@ -304,11 +331,9 @@ with tab1:
                 ]
             )
 
-            # ---- 建立「單筆交易特寫 / 近期視窗」選單（解決全部擠成一坨的問題！） ----
             focus_options: List[str] = []
             focus_map: Dict[str, tuple] = {}
 
-            # 若有最新尚未過期的成形中觀察訊號，放最前面方便看最新狀態
             if strategy_type == "w_bottom" and res["forming_patterns"]:
                 fp = res["forming_patterns"][-1]
                 key_f = f"👀 目前成形中右腳觀察 (頸線 {fp.neckline:.1f})"
@@ -322,7 +347,6 @@ with tab1:
                     focus_options.append(key_n)
                     focus_map[key_n] = ("near_trend", ns)
 
-            # 每一筆歷史交易獨立特寫（由新到舊排列，預設看最新一筆！）
             for idx_rev in range(len(trades_list) - 1, -1, -1):
                 tr = trades_list[idx_rev]
                 sign_icon = "🟢" if tr.net_return_pct > 0 else "🔴"
@@ -330,7 +354,6 @@ with tab1:
                 focus_options.append(opt_lbl)
                 focus_map[opt_lbl] = ("trade", tr)
 
-            # 固定時間跨度選項
             for lbl, bars_cnt in [
                 ("📅 最近 3 個月 (約 60 根 K 線)", 62),
                 ("📅 最近 6 個月 (約 120 根 K 線)", 125),
@@ -340,7 +363,6 @@ with tab1:
                 focus_options.append(lbl)
                 focus_map[lbl] = ("bars", bars_cnt)
 
-            # 預設選第一個特寫（若有交易則預設選最新一筆交易特寫！）
             default_focus_idx = 0
             for i_opt, opt_name in enumerate(focus_options):
                 if opt_name.startswith("🎯"):
@@ -390,7 +412,7 @@ with tab1:
                     st.markdown(
                         f'<div class="spot-banner">'
                         f"<b>🚀 順勢突破特寫</b>｜"
-                        f"箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b>（量比 {hi_trend_obj.vol_ratio}x）｜"
+                        f"箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b>（量比 {hi_trend_obj.vol_ratio}x / 20日均量 {int(hi_trend_obj.avg_lots_20d)}張）｜"
                         f"防守 <b>{hi_trend_obj.defense_low:.1f}</b><br>"
                         f"買進 <b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
                         f"出場 <b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
@@ -452,58 +474,107 @@ with tab1:
 
             st.markdown("#### 📋 歷史交易明細")
             if not trades_list:
-                st.info("此區間無觸發交易，可點開上方「⚙️ 調整策略參數」放寬條件或切換標的。")
+                st.info("此區間無符合條件（含 20 日均量流動性門檻）的交易，可點上方「⚙️」微調參數。")
             else:
                 show_full_cols = st.checkbox("顯示完整詳細欄位", value=False)
                 t_df = trades_to_dataframe(trades_list, compact_mobile=not show_full_cols)
                 st.dataframe(t_df, use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# Tab 2: 每日盤後找標的（放第二格方便手機每天收盤點開直接掃描看特寫圖！）
+# Tab 2: 每日盤後找標的（支援全市場 1,900+ 檔上市櫃動態篩選有量股！）
 # ==============================================================================
 with tab2:
-    st.caption(
-        "已內建 42 檔橫跨半導體、AI、金融、電信防禦、內需食品、重電、航運與高股息/債券 ETF 的標的池，多頭或空頭資金輪動時皆能篩出多頭強勢突破股。"
+    pool_mode_scan = st.radio(
+        "選股池範圍",
+        options=[
+            "🌐 全市場上市＋上櫃（自動排除無量股）",
+            "⭐ 精選 42 檔跨產業龍頭（極速）",
+            "✏️ 自訂代碼清單",
+        ],
+        horizontal=True,
+        key="pool_mode_scan",
     )
-    sc_col1, sc_col2 = st.columns(2)
-    with sc_col1:
-        recent_bars_scan = st.slider("篩選最近 N 個交易日內剛突破", 1, 10, 3)
-    with sc_col2:
-        watch_dist_scan = st.slider("觀察名單：距突破價差距上限 (%)", 1.0, 8.0, 3.5, 0.5)
 
-    with st.expander("📝 編輯掃描股票池清單（預設 42 檔多產業龍頭）", expanded=False):
-        pool_text_scan = st.text_area(
-            "代碼清單（逗號或空白分隔）", value=default_pool_str, height=90, key="pool_scan_in"
+    include_etf_scan = False
+    max_scan_stocks = 650
+    custom_scan_str = default_pool_str
+
+    if pool_mode_scan.startswith("🌐"):
+        liq_desc = (
+            f"≥ {min_lots_filter} 張"
+            + (f" 或成交額 ≥ {min_turnover_m_filter} 百萬" if min_turnover_m_filter > 0 else "")
+            if use_liquidity_filter
+            else "未限制（可在上方 ⚙️ 開啟）"
         )
-        force_scan_refresh = st.checkbox("強制重新連線抓取最新收盤價", value=False)
+        mc1, mc2 = st.columns([2, 1])
+        with mc1:
+            max_scan_stocks = st.slider(
+                "掃描活躍股上限檔數（依成交額由大到小排序）",
+                min_value=100,
+                max_value=800,
+                value=550,
+                step=50,
+                help="全市場符合單日千張的上市櫃股票約 500~600 檔；首次批次下載約需 15~25 秒，當日第二次起快取秒讀！",
+            )
+        with mc2:
+            include_etf_scan = st.checkbox("一併納入 ETF (00開頭)", value=False, key="inc_etf_scan")
+        st.caption(f"💧 目前流動性過濾條件：**單日 {liq_desc}，且突破當下 20 日均量同步達標**。")
+    elif pool_mode_scan.startswith("✏️"):
+        custom_scan_str = st.text_area(
+            "輸入自訂代碼清單（逗號或空白分隔）",
+            value=default_pool_str,
+            height=80,
+            key="custom_scan_in",
+        )
+
+    sc_col1, sc_col2, sc_col3 = st.columns([1.3, 1.3, 1])
+    with sc_col1:
+        recent_bars_scan = st.slider("篩選最近 N 日內剛突破", 1, 10, 3)
+    with sc_col2:
+        watch_dist_scan = st.slider("觀察名單：距突破價上限 (%)", 1.0, 8.0, 3.0, 0.5)
+    with sc_col3:
+        force_scan_refresh = st.checkbox("強制重抓最新日K", value=False)
 
     scan_btn = st.button(
-        f"🔍 立即掃描最新【{'順勢突破' if strategy_type == 'trend' else 'W底突破'}】標的",
+        f"🔍 立即掃描【{'全市場活躍股' if pool_mode_scan.startswith('🌐') else ('精選42檔' if pool_mode_scan.startswith('⭐') else '自訂清單')}】",
         type="primary",
         use_container_width=True,
     )
 
     if scan_btn:
-        scan_tickers = parse_ticker_list(pool_text_scan)
-        scan_dfs: Dict[str, pd.DataFrame] = {}
-        scan_start = (dt.date.today() - dt.timedelta(days=450)).isoformat()
-        today_iso = dt.date.today().isoformat()
-
-        prog_s = st.progress(0.0, text="正在掃描多產業台股池...")
-        for idx, code in enumerate(scan_tickers):
-            prog_s.progress(
-                (idx + 1) / len(scan_tickers),
-                text=f"掃描中 ({idx + 1}/{len(scan_tickers)})：{get_display_label(code)}",
-            )
-            df_s = load_stock_data(
-                code,
-                start_date=scan_start,
-                end_date=today_iso,
+        prog_s = st.progress(0.02, text="正在準備選股池清單...")
+        if pool_mode_scan.startswith("🌐"):
+            eff_lots = float(min_lots_filter) if use_liquidity_filter else 100.0
+            eff_val = float(min_turnover_m_filter) if use_liquidity_filter else 10.0
+            scan_tickers, total_univ = get_liquid_market_tickers(
+                min_lots=eff_lots,
+                min_turnover_m=eff_val,
+                include_etf=include_etf_scan,
+                max_stocks=max_scan_stocks,
                 force_refresh=force_scan_refresh,
             )
-            if not df_s.empty:
-                scan_dfs[code] = df_s
-        prog_s.empty()
+            st.toast(f"已從全市場 {total_univ} 檔篩出 {len(scan_tickers)} 檔有量活躍股！")
+        elif pool_mode_scan.startswith("⭐"):
+            scan_tickers = list(DEFAULT_STOCK_POOL.keys())
+            total_univ = len(scan_tickers)
+        else:
+            scan_tickers = parse_ticker_list(custom_scan_str)
+            total_univ = len(scan_tickers)
+
+        # 盤後掃描抓取近 360 天（約 240+ 根交易日 K，足夠計算 MA200 與 W 底，且全市場極速省記憶體）
+        need_days = max(360, int(trend_cfg.trend_ma_period * 2))
+        scan_start = (dt.date.today() - dt.timedelta(days=need_days)).isoformat()
+        today_iso = dt.date.today().isoformat()
+
+        scan_dfs = batch_load_stock_data(
+            scan_tickers,
+            start_date=scan_start,
+            end_date=today_iso,
+            force_refresh=force_scan_refresh,
+            chunk_size=80,
+            progress_callback=lambda p, msg: prog_s.progress(min(max(p, 0.02), 0.95), text=msg),
+        )
+        prog_s.progress(0.97, text=f"正在對 {len(scan_dfs)} 檔有量股計算型態與突破訊號...")
 
         df_b, df_w, sig_lookup = scan_daily_signals(
             scan_dfs,
@@ -515,7 +586,10 @@ with tab2:
             stop_loss_pct=bt_cfg.stop_loss_pct,
             target_multiplier=bt_cfg.target_multiplier,
         )
+        prog_s.empty()
+
         st.session_state["scan_strategy"] = strategy_type
+        st.session_state["scan_summary"] = (total_univ, len(scan_dfs))
         st.session_state["scan_dfs"] = scan_dfs
         st.session_state["scan_breakout"] = df_b
         st.session_state["scan_watch"] = df_w
@@ -529,6 +603,12 @@ with tab2:
         df_w = st.session_state["scan_watch"]
         scan_dfs_cached = st.session_state["scan_dfs"]
         sig_lookup_cached = st.session_state["scan_lookup"]
+        univ_cnt, loaded_cnt = st.session_state.get("scan_summary", (0, len(scan_dfs_cached)))
+
+        st.success(
+            f"✅ 掃描完成：從母體 **{univ_cnt}** 檔過濾無量股後，實際檢測 **{loaded_cnt}** 檔活躍標的｜"
+            f"已突破 **{len(df_b)}** 檔、蓄勢觀察 **{len(df_w)}** 檔"
+        )
 
         st.markdown(f"#### 🔥 清單 A：近 {recent_bars_scan} 日已突破買進訊號（{len(df_b)} 檔）")
         if df_b.empty:
@@ -544,13 +624,13 @@ with tab2:
 
         preview_opts = []
         for _, r in df_b.iterrows():
-            preview_opts.append(f"🔥 [已突破] {r['代碼']} {r['名稱']}")
+            preview_opts.append(f"🔥 [已突破] {r['代碼']} {r['名稱']} (均量 {r['20日均量(張)']}張)")
         for _, r in df_w.iterrows():
             preview_opts.append(f"👀 [觀察中] {r['代碼']} {r['名稱']} (差 {r['距突破(%)']}%)")
 
         if preview_opts:
             st.divider()
-            chosen_prev = st.selectbox("🖼️ 點選標的查看放大特寫 K 線圖", options=preview_opts)
+            chosen_prev = st.selectbox("🖼️ 點選標的查看互動 K 線圖", options=preview_opts)
             is_brk = "[已突破]" in chosen_prev
             p_code = chosen_prev.split()[2]
             lookup_key = f"{'A' if is_brk else 'B'}:{p_code}"
@@ -587,35 +667,67 @@ with tab2:
                 st.caption("👆 手機可單指左右滑動、雙指縮放、長按看單日價量。")
 
 # ==============================================================================
-# Tab 3: 多股股票池統計回測
+# Tab 3: 多股股票池統計回測（支援全市場活躍股 + 當下 20 日均量嚴格把關）
 # ==============================================================================
 with tab3:
-    st.caption("一次對 42 檔跨產業股票池跑完整歷史回測，驗證策略在多空循環下的整體勝率、賺賠比與資金曲線。")
-    with st.expander("📝 編輯回測股票池與持倉上限", expanded=False):
-        pool_text_bt = st.text_area(
+    pool_mode_bt = st.radio(
+        "回測選股池範圍",
+        options=[
+            "⭐ 精選 42 檔跨產業龍頭（極速）",
+            "🌐 全市場上市＋上櫃活躍股（排除無量股）",
+            "✏️ 自訂代碼清單",
+        ],
+        horizontal=True,
+        key="pool_mode_bt",
+    )
+
+    max_bt_stocks = 250
+    custom_bt_str = default_pool_str
+    if pool_mode_bt.startswith("🌐"):
+        max_bt_stocks = st.slider(
+            "納入全市場成交額前 N 檔活躍股回測（進場時同步檢查突破當下 20 日均量達標）",
+            min_value=50,
+            max_value=600,
+            value=250,
+            step=50,
+        )
+    elif pool_mode_bt.startswith("✏️"):
+        custom_bt_str = st.text_area(
             "回測股票池清單", value=default_pool_str, height=85, key="pool_bt_in"
         )
-        max_positions = st.slider("最多同時持倉檔數（等分資金、不開槓桿）", 1, 15, 5)
+
+    max_positions = st.slider("投資組合最多同時持倉檔數（等分資金、不開槓桿）", 1, 20, 5)
 
     run_pool_btn = st.button(
-        f"🚀 執行全股票池【{'順勢突破' if strategy_type == 'trend' else 'W底突破'}】回測",
+        f"🚀 執行【{'全市場前 ' + str(max_bt_stocks) + ' 檔活躍股' if pool_mode_bt.startswith('🌐') else ('精選 42 檔' if pool_mode_bt.startswith('⭐') else '自訂股票池')}】歷史回測",
         type="primary",
         use_container_width=True,
     )
 
     if run_pool_btn:
-        tickers = parse_ticker_list(pool_text_bt)
-        stock_dfs_bt: Dict[str, pd.DataFrame] = {}
-        prog = st.progress(0.0, text="載入股票池歷史資料...")
-        for idx, code in enumerate(tickers):
-            prog.progress(
-                (idx + 1) / len(tickers),
-                text=f"載入中 ({idx + 1}/{len(tickers)})：{get_display_label(code)}",
+        prog = st.progress(0.02, text="準備回測標的清單...")
+        if pool_mode_bt.startswith("🌐"):
+            eff_lots = float(min_lots_filter) if use_liquidity_filter else 100.0
+            eff_val = float(min_turnover_m_filter) if use_liquidity_filter else 10.0
+            tickers, _ = get_liquid_market_tickers(
+                min_lots=eff_lots,
+                min_turnover_m=eff_val,
+                include_etf=False,
+                max_stocks=max_bt_stocks,
             )
-            df_item = load_stock_data(code, start_date=start_str, end_date=end_str)
-            if not df_item.empty:
-                stock_dfs_bt[code] = df_item
-        prog.empty()
+        elif pool_mode_bt.startswith("⭐"):
+            tickers = list(DEFAULT_STOCK_POOL.keys())
+        else:
+            tickers = parse_ticker_list(custom_bt_str)
+
+        stock_dfs_bt = batch_load_stock_data(
+            tickers,
+            start_date=start_str,
+            end_date=end_str,
+            chunk_size=75,
+            progress_callback=lambda p, msg: prog.progress(min(max(p, 0.02), 0.94), text=msg),
+        )
+        prog.progress(0.96, text=f"正在模擬 {len(stock_dfs_bt)} 檔歷史交易與組合資金曲線...")
 
         st.session_state["port_res"] = run_portfolio_backtest(
             stock_dfs_bt,
@@ -624,6 +736,7 @@ with tab3:
             trend_config=trend_cfg,
             max_positions=max_positions,
         )
+        prog.empty()
         st.session_state["port_strat"] = strategy_type
         st.session_state["port_cnt"] = len(stock_dfs_bt)
 
@@ -632,7 +745,9 @@ with tab3:
         sm = pres["all_sample_metrics"]
         pm = pres["portfolio_metrics"]
 
-        st.markdown(f"**📊 全股票池總樣本統計（共 {st.session_state.get('port_cnt', 0)} 檔）**")
+        st.markdown(
+            f"**📊 全股票池總樣本統計（共檢測 {st.session_state.get('port_cnt', 0)} 檔｜已套用突破當下 20 日均量門檻）**"
+        )
         render_kpi_grid(
             [
                 ("組合總報酬", f"{pm['total_return_pct']:+.1f}%", "pos" if pm["total_return_pct"] > 0 else "neg"),
