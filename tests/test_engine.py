@@ -133,7 +133,9 @@ def test_full_market_universe_and_batch_loader():
                 focus_trade=tr,
                 initial_range_idx=tr.focus_slice_bounds(len(df_2454)),
             )
-            assert "LightweightCharts" in k_html
+            assert "LightweightCharts" in k_html and "overlay-canvas" in k_html
+            if stype == "trend":
+                assert "strokeRect" in k_html and '"boxes": [{' in k_html
 
         port = run_portfolio_backtest(
             batch_dfs, w_cfg, bt_cfg, trend_config=t_cfg, max_positions=3
@@ -151,8 +153,52 @@ def test_full_market_universe_and_batch_loader():
         assert isinstance(b_df, pd.DataFrame) and isinstance(w_df, pd.DataFrame)
 
 
+def test_failed_breakout_box_reentry_stop():
+    """驗證突破箱頂後若跌回箱頂下方 X% (預設 2.5%) 會立即觸發假突破停損出場。"""
+    rows = []
+    d0 = dt.date(2025, 1, 1)
+    for i in range(72):
+        if i < 45:
+            c, h, l_px = 90.0 + i * 0.15, 91.0 + i * 0.15, 89.0 + i * 0.15
+        elif i < 66:
+            c, h, l_px = 98.0, 100.0, 95.0  # 20日箱型區間: 95 ~ 100
+        elif i == 66:
+            c, h, l_px = 101.5, 102.0, 99.5  # 收盤突破箱頂 100
+        elif i == 67:
+            c, h, l_px = 99.0, 101.5, 98.5   # 隔日開盤買進，小拉回尚未跌破 97.5 (-2.5%)
+        elif i == 68:
+            c, h, l_px = 97.2, 99.0, 97.0    # 收盤跌回箱頂下 2.8% (<= 97.5) -> 觸發假突破停損
+        else:
+            c, h, l_px = 94.0, 96.5, 93.0
+        vol = 3_000_000 if i == 66 else 1_500_000
+        rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": c,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": float(vol),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    tc = TrendBreakoutConfig(entry_lookback=20, exit_lookback=10, use_ma_filter=True, trend_ma_period=60)
+    bc = BacktestConfig(
+        strategy_type="trend",
+        use_box_reentry_stop=True,
+        box_reentry_stop_pct=2.5,
+        stop_loss_pct=7.0,
+    )
+    res = simulate_stock_trades("2330", df, WBottomConfig(), bc, trend_config=tc)
+    assert len(res["trades"]) == 1
+    assert "跌回箱型停損" in res["trades"][0].exit_reason
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
+    test_failed_breakout_box_reentry_stop()
+    print("[PASS] 假突破跌回箱型停損 (-2.5%) 觸發邏輯測試通過")
     test_full_market_universe_and_batch_loader()
-    print("[PASS] 全市場上市+上櫃動態篩選、批次下載快取與雙策略掃描回測全部通過")
+    print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")

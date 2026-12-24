@@ -39,6 +39,8 @@ class BacktestConfig:
     use_time_stop: bool = False         # 時間到期出場（順勢策略預設關閉讓獲利奔跑）
     max_hold_days: int = 50             # 最長持有交易日數
     # 順勢突破專屬出場
+    use_box_reentry_stop: bool = True   # 假突破停損：收盤跌回箱頂下方 X% 視為突破失敗出場
+    box_reentry_stop_pct: float = 2.5   # 跌回箱頂下方幅度 (%)，預設 2.5%
     use_channel_exit: bool = True       # 跌破過去 M 日最低價平倉出場（海龜通道出場）
     # W 底專屬出場
     use_foot_stop: bool = True          # 跌破右腳低點 L2 停損
@@ -227,6 +229,7 @@ def simulate_stock_trades(
                     continue
 
             highest_close = closes[entry_idx]
+            box_fail_price = sig.breakout_level * (1.0 - bt_config.box_reentry_stop_pct / 100.0)
             exit_idx = n - 1
             raw_exit = float(closes[n - 1])
             exit_reason = "持倉中 (順勢續抱)"
@@ -238,13 +241,16 @@ def simulate_stock_trades(
                 hold_bars = i - entry_idx + 1
 
                 trigger_reason: Optional[str] = None
-                # 1. 固定百分比初始停損
-                if (
+                # 1. 假突破停損：收盤跌回箱頂下方 X% 進入箱型整理區，視為突破失敗提早止血
+                if bt_config.use_box_reentry_stop and closes[i] <= box_fail_price:
+                    trigger_reason = f"跌回箱型停損(-{bt_config.box_reentry_stop_pct:.1f}%)"
+                # 2. 固定百分比初始停損（防止跳空過高買進時離箱頂太遠）
+                elif (
                     bt_config.use_pct_stop
                     and ((closes[i] - raw_entry) / raw_entry * 100.0) <= -bt_config.stop_loss_pct
                 ):
                     trigger_reason = f"固定停損(-{bt_config.stop_loss_pct:.1f}%)"
-                # 2. 海龜通道出場：跌破過去 M 日最低價平倉（讓波段獲利奔跑）
+                # 3. 海龜通道出場：跌破過去 M 日最低價平倉（讓波段獲利奔跑）
                 elif (
                     bt_config.use_channel_exit
                     and (not np.isnan(exit_channel_arr[i]))

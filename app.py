@@ -183,6 +183,22 @@ with st.expander("⚙️ 點此調整策略參數、流動性門檻（預設千�
         use_channel_exit = st.checkbox(
             f"啟用跌破 {exit_lookback} 日低點平倉出場（讓大波段獲利奔跑）", value=True
         )
+        fb1, fb2 = st.columns([1.2, 1.5])
+        with fb1:
+            use_box_reentry_stop = st.checkbox(
+                "啟用「假突破跌回箱型」停損",
+                value=True,
+                help="突破箱頂買進後，若收盤價跌回箱頂下方超過 X% 進入整理區，視為突破失敗提早止血出場。",
+            )
+        with fb2:
+            box_reentry_stop_pct = st.slider(
+                "跌回箱頂下方幅度 (%)",
+                min_value=1.0,
+                max_value=6.0,
+                value=2.5,
+                step=0.5,
+                disabled=not use_box_reentry_stop,
+            )
         pivot_window, min_bars, max_bars = 5, 10, 60
         min_foot_diff, max_foot_diff, min_depth_pct = -3.0, 5.0, 6.0
         use_foot_stop, use_target_tp, target_multiplier = True, False, 1.2
@@ -208,6 +224,7 @@ with st.expander("⚙️ 點此調整策略參數、流動性門檻（預設千�
         )
         entry_lookback, exit_lookback, use_ma_filter = 20, 10, True
         trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
+        use_box_reentry_stop, box_reentry_stop_pct = True, 2.5
 
     st.markdown("**🛡️ 通用風控與台股交易成本**")
     rc1, rc2, rc3 = st.columns(3)
@@ -271,6 +288,8 @@ bt_cfg = BacktestConfig(
     trailing_stop_pct=float(trailing_stop_pct),
     use_time_stop=use_time_stop,
     max_hold_days=int(max_hold_days),
+    use_box_reentry_stop=use_box_reentry_stop,
+    box_reentry_stop_pct=float(box_reentry_stop_pct),
     use_channel_exit=use_channel_exit,
     use_foot_stop=use_foot_stop,
     use_target_tp=use_target_tp,
@@ -409,11 +428,16 @@ with tab1:
                     )
                 elif focus_tr_obj.trend_signal is not None:
                     hi_trend_obj = focus_tr_obj.trend_signal
+                    fb_txt = (
+                        f"｜假突破停損 <b>{hi_trend_obj.breakout_level * (1.0 - bt_cfg.box_reentry_stop_pct / 100.0):.1f}</b> (-{bt_cfg.box_reentry_stop_pct:.1f}%)"
+                        if bt_cfg.use_box_reentry_stop
+                        else ""
+                    )
                     st.markdown(
                         f'<div class="spot-banner">'
-                        f"<b>🚀 順勢突破特寫</b>｜"
-                        f"箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b>（量比 {hi_trend_obj.vol_ratio}x / 20日均量 {int(hi_trend_obj.avg_lots_20d)}張）｜"
-                        f"防守 <b>{hi_trend_obj.defense_low:.1f}</b><br>"
+                        f"<b>🚀 箱型突破特寫</b>｜"
+                        f"箱頂 <b>{hi_trend_obj.breakout_level:.1f}</b> ～ 箱底 <b>{hi_trend_obj.box_low:.1f}</b>"
+                        f"（量比 {hi_trend_obj.vol_ratio}x / 均量 {int(hi_trend_obj.avg_lots_20d)}張）{fb_txt}<br>"
                         f"買進 <b>{focus_tr_obj.entry_date} ({focus_tr_obj.entry_price})</b> → "
                         f"出場 <b>{focus_tr_obj.exit_date} ({focus_tr_obj.exit_price})</b>｜"
                         f"淨報酬 <b>{focus_tr_obj.net_return_pct:+.2f}%</b>（{focus_tr_obj.exit_reason}）"
@@ -584,6 +608,8 @@ with tab2:
             recent_breakout_bars=recent_bars_scan,
             watch_distance_pct=watch_dist_scan,
             stop_loss_pct=bt_cfg.stop_loss_pct,
+            use_box_reentry_stop=bt_cfg.use_box_reentry_stop,
+            box_reentry_stop_pct=bt_cfg.box_reentry_stop_pct,
             target_multiplier=bt_cfg.target_multiplier,
         )
         prog_s.empty()

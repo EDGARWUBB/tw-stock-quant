@@ -19,6 +19,8 @@ def scan_daily_signals(
     recent_breakout_bars: int = 3,
     watch_distance_pct: float = 4.0,
     stop_loss_pct: float = 7.0,
+    use_box_reentry_stop: bool = True,
+    box_reentry_stop_pct: float = 2.5,
     target_multiplier: float = 1.2,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股）。"""
@@ -48,20 +50,26 @@ def scan_daily_signals(
 
             if matched_sig is not None:
                 pct_stop_price = last_close * (1.0 - stop_loss_pct / 100.0)
-                suggested_stop = max(matched_sig.defense_low, pct_stop_price)
-                breakout_rows.append(
-                    {
-                        "代碼": code,
-                        "名稱": name,
-                        "突破日": matched_sig.signal_date,
-                        "最新收盤": round(last_close, 2),
-                        "箱頂突破價": round(matched_sig.breakout_level, 2),
-                        "突破量比": matched_sig.vol_ratio,
-                        "20日均量(張)": int(matched_sig.avg_lots_20d),
-                        f"{t_cfg.exit_lookback}日防守價": round(matched_sig.defense_low, 2),
-                        "參考停損價": round(suggested_stop, 2),
-                    }
+                box_fail_price = (
+                    matched_sig.breakout_level * (1.0 - box_reentry_stop_pct / 100.0)
+                    if use_box_reentry_stop
+                    else 0.0
                 )
+                suggested_stop = max(matched_sig.defense_low, pct_stop_price, box_fail_price)
+                row_item = {
+                    "代碼": code,
+                    "名稱": name,
+                    "突破日": matched_sig.signal_date,
+                    "最新收盤": round(last_close, 2),
+                    "箱頂突破價": round(matched_sig.breakout_level, 2),
+                    "突破量比": matched_sig.vol_ratio,
+                    "20日均量(張)": int(matched_sig.avg_lots_20d),
+                }
+                if use_box_reentry_stop:
+                    row_item["假突破停損價"] = round(box_fail_price, 2)
+                row_item[f"{t_cfg.exit_lookback}日防守價"] = round(matched_sig.defense_low, 2)
+                row_item["參考停損價"] = round(suggested_stop, 2)
+                breakout_rows.append(row_item)
                 signal_lookup[f"A:{code}"] = matched_sig
                 continue
 

@@ -1,11 +1,11 @@
 """
-手機優先 TradingView Lightweight Charts（v4.2.1）互動圖表模組。
+手機優先 TradingView Lightweight Charts（v4.2.1）互動圖表模組（清爽實線箱型框版）。
 
-改用原生 Canvas 金融圖表引擎（免額外 pip 套件、免工具列遮擋）：
-- 手機單指左右滑動歷史 K 線、雙指流暢縮放時間軸、Y 軸自動緊貼畫面高低價。
-- 垂直滑動保留給網頁捲動（vertTouchDrag: false），滑動網頁不卡在圖表裡。
-- 獨立 HTML 標題列 + 即時十字線 OHLC 數值列 + 精簡色點圖例，徹底解決標題/圖例/按鈕重疊。
-- 精巧不遮蔽 K 棒的標記（L1 / 頸 / L2 / 突破 / 買 / 賣）與右側價軸水平虛線標籤。
+核心視覺設計：
+- 徹底移除整張圖密密麻麻的階梯虛線與橫跨全螢幕的水平虛線。
+- 順勢突破模式：直接在 Canvas 圖層用「實線矩形方框 + 淡色半透明底」把突破前的 N 日箱型整理區完整框起來，
+  並隨手機單指滑動、雙指縮放 60fps 即時同步，左上角附精巧「箱頂價」小標籤（完全不擋突破 K 棒與買賣點）。
+- W 底模式：以俐落藍色折線畫出 L1 -> 頸 -> L2 -> 突破，並只在該型態區間內畫出局部頸線，不橫跨全圖。
 """
 
 from __future__ import annotations
@@ -50,6 +50,496 @@ def _short_date(d: str) -> str:
     return s
 
 
+_KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: transparent;
+    color: #0f172a;
+    overflow: hidden;
+  }
+  .card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .hdr {
+    padding: 8px 10px 6px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    background: #f8fafc;
+  }
+  .hdr-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .hdr-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .btn-group {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .zbtn {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .zbtn:active, .zbtn.active {
+    background: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
+  }
+  .ohlc-bar {
+    font-size: 11px;
+    color: #475569;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-height: 16px;
+  }
+  .lg-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 4px;
+  }
+  .lg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: #475569;
+  }
+  .lg-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    display: inline-block;
+  }
+  .lg-box {
+    width: 11px;
+    height: 8px;
+    border: 1.6px solid #4f46e5;
+    background: rgba(79, 70, 229, 0.14);
+    border-radius: 2px;
+    display: inline-block;
+  }
+  #chart-wrap {
+    position: relative;
+    width: 100%;
+    height: __HEIGHT__px;
+    touch-action: pan-y;
+  }
+  #tv-chart {
+    width: 100%;
+    height: 100%;
+  }
+  #overlay-canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+    z-index: 4;
+  }
+  .fallback-msg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: __HEIGHT__px;
+    color: #64748b;
+    font-size: 13px;
+    padding: 16px;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="hdr">
+    <div class="hdr-top">
+      <div class="hdr-title">__TITLE__</div>
+      <div class="btn-group">
+        <button class="zbtn active" data-mode="focus">聚焦</button>
+        <button class="zbtn" data-mode="65">3月</button>
+        <button class="zbtn" data-mode="130">6月</button>
+        <button class="zbtn" data-mode="250">1年</button>
+        <button class="zbtn" data-mode="all">全覽</button>
+      </div>
+    </div>
+    <div class="ohlc-bar" id="ohlc-bar">__DEFAULT_OHLC__</div>
+    <div class="lg-row">__LEGEND_HTML__</div>
+  </div>
+  <div id="chart-wrap">
+    <div id="tv-chart"></div>
+    <canvas id="overlay-canvas"></canvas>
+  </div>
+</div>
+
+<script>
+(function() {
+  const DATA = __PAYLOAD_JSON__;
+
+  function loadScript(src, onOk, onErr) {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = onOk;
+    s.onerror = onErr;
+    document.head.appendChild(s);
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  function init() {
+    const wrap = document.getElementById('chart-wrap');
+    const tvContainer = document.getElementById('tv-chart');
+    const overlay = document.getElementById('overlay-canvas');
+    const ohlcBar = document.getElementById('ohlc-bar');
+
+    if (!window.LightweightCharts) {
+      tvContainer.innerHTML = '<div class="fallback-msg">圖表套件載入失敗，請檢查網路連線後重新整理頁面。</div>';
+      return;
+    }
+
+    const chart = LightweightCharts.createChart(tvContainer, {
+      width: wrap.clientWidth,
+      height: DATA.chartHeight,
+      layout: {
+        background: { type: 'solid', color: '#ffffff' },
+        textColor: '#334155',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: '#f8fafc' },
+        horzLines: { color: '#f1f5f9' },
+      },
+      crosshair: {
+        mode: LightweightCharts.CrosshairMode.Normal,
+        vertLine: { color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' },
+        horzLine: { color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' },
+      },
+      rightPriceScale: {
+        borderColor: '#e2e8f0',
+        autoScale: true,
+        scaleMargins: { top: 0.14, bottom: 0.25 },
+      },
+      timeScale: {
+        borderColor: '#e2e8f0',
+        timeVisible: false,
+        rightOffset: 4,
+        barSpacing: 8,
+        minBarSpacing: 1.5,
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: false,
+      },
+      handleScale: {
+        axisPressedMouseMove: true,
+        mouseWheel: true,
+        pinch: true,
+      },
+    });
+
+    const volSeries = chart.addHistogramSeries({
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'vol',
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+    chart.priceScale('vol').applyOptions({
+      scaleMargins: { top: 0.80, bottom: 0.0 },
+    });
+    volSeries.setData(DATA.volumes);
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#ef4444',
+      downColor: '#10b981',
+      borderUpColor: '#ef4444',
+      borderDownColor: '#10b981',
+      wickUpColor: '#ef4444',
+      wickDownColor: '#10b981',
+    });
+    candleSeries.setData(DATA.candles);
+
+    // 平滑均線（只留乾淨的一條趨勢均線，不畫雜亂階梯虛線）
+    for (const ln of DATA.lines) {
+      const s = chart.addLineSeries({
+        color: ln.color,
+        lineWidth: ln.lineWidth,
+        lineStyle: 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        crosshairMarkerVisible: false,
+      });
+      s.setData(ln.data);
+    }
+
+    // W 底折線
+    for (const wl of DATA.wLines) {
+      const s = chart.addLineSeries({
+        color: wl.color,
+        lineWidth: wl.lineWidth,
+        lineStyle: 0,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        crosshairMarkerVisible: false,
+      });
+      s.setData(wl.data);
+    }
+
+    if (DATA.markers && DATA.markers.length > 0) {
+      candleSeries.setMarkers(DATA.markers);
+    }
+
+    function syncOverlaySize() {
+      const dpr = window.devicePixelRatio || 1;
+      const w = wrap.clientWidth;
+      const h = DATA.chartHeight;
+      overlay.style.width = w + 'px';
+      overlay.style.height = h + 'px';
+      overlay.width = Math.max(1, Math.round(w * dpr));
+      overlay.height = Math.max(1, Math.round(h * dpr));
+    }
+
+    let rafId = null;
+    function drawOverlay() {
+      const ctx = overlay.getContext('2d');
+      if (!ctx) return;
+      const dpr = window.devicePixelRatio || 1;
+      const totalW = wrap.clientWidth;
+      const totalH = DATA.chartHeight;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, totalW, totalH);
+
+      const rightAxisW = chart.priceScale('right').width() || 52;
+      const timeAxisH = chart.timeScale().height() || 26;
+      const plotW = Math.max(0, totalW - rightAxisW);
+      const plotH = Math.max(0, totalH - timeAxisH);
+      if (plotW <= 10 || plotH <= 10) return;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, plotW, plotH);
+      ctx.clip();
+
+      const ts = chart.timeScale();
+      const c0 = ts.logicalToCoordinate(0);
+      const c1Ref = ts.logicalToCoordinate(1);
+      const halfBar = (c0 !== null && c1Ref !== null)
+        ? Math.max(1.5, Math.abs(c1Ref - c0) * 0.45)
+        : 3.5;
+
+      // 1. 繪製「實線箱型整理框」
+      if (DATA.boxes && DATA.boxes.length > 0) {
+        for (const b of DATA.boxes) {
+          const x1 = ts.logicalToCoordinate(b.i1);
+          const x2 = ts.logicalToCoordinate(b.i2);
+          if (x1 === null || x2 === null) continue;
+
+          const xLeft = Math.min(x1, x2) - halfBar;
+          const xRight = Math.max(x1, x2) + halfBar;
+          if (xRight < 0 || xLeft > plotW) continue;
+
+          const py1 = candleSeries.priceToCoordinate(b.high);
+          const py2 = candleSeries.priceToCoordinate(b.low);
+          if (py1 === null || py2 === null) continue;
+
+          const yTop = Math.min(py1, py2);
+          const yBot = Math.max(py1, py2);
+          const bw = Math.max(2, xRight - xLeft);
+          const bh = Math.max(3, yBot - yTop);
+
+          // 清爽淡靛藍半透明填充 + 實線方框（零虛線！）
+          ctx.fillStyle = b.primary ? 'rgba(79, 70, 229, 0.10)' : 'rgba(79, 70, 229, 0.06)';
+          ctx.fillRect(xLeft, yTop, bw, bh);
+
+          ctx.strokeStyle = b.primary ? 'rgba(79, 70, 229, 0.90)' : 'rgba(99, 102, 241, 0.62)';
+          ctx.lineWidth = b.primary ? 2.0 : 1.4;
+          ctx.setLineDash([]);
+          ctx.strokeRect(xLeft, yTop, bw, bh);
+
+          // 方框左上角小巧「箱頂價」標籤（遠離右側突破 K 棒，絕不重疊）
+          const visLeft = Math.max(4, xLeft);
+          const visRight = Math.min(plotW - 4, xRight);
+          if (b.label && (visRight - visLeft >= 58)) {
+            ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "PingFang TC", sans-serif';
+            const tw = ctx.measureText(b.label).width;
+            const padX = 5;
+            const pillW = tw + padX * 2;
+            const pillH = 16;
+            const pillX = visLeft;
+            const pillY = (yTop >= 20) ? (yTop - pillH - 2) : (yTop + 3);
+
+            roundRectPath(ctx, pillX, pillY, pillW, pillH, 4);
+            ctx.fillStyle = b.primary ? 'rgba(79, 70, 229, 0.92)' : 'rgba(99, 102, 241, 0.80)';
+            ctx.fill();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(b.label, pillX + padX, pillY + pillH / 2 + 0.5);
+          }
+        }
+      }
+
+      // 2. W 底局部頸線線段（僅畫在 L1 ~ 突破日之間，不橫跨全圖）
+      if (DATA.neckSegments && DATA.neckSegments.length > 0) {
+        for (const seg of DATA.neckSegments) {
+          const sx1 = ts.logicalToCoordinate(seg.i1);
+          const sx2 = ts.logicalToCoordinate(seg.i2);
+          const sy = candleSeries.priceToCoordinate(seg.price);
+          if (sx1 === null || sx2 === null || sy === null) continue;
+          const xL = Math.min(sx1, sx2) - halfBar;
+          const xR = Math.max(sx1, sx2) + halfBar;
+          if (xR < 0 || xL > plotW) continue;
+
+          ctx.beginPath();
+          ctx.moveTo(xL, sy);
+          ctx.lineTo(xR, sy);
+          ctx.strokeStyle = 'rgba(147, 51, 234, 0.88)';
+          ctx.lineWidth = seg.primary ? 2.0 : 1.5;
+          ctx.setLineDash([]);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    function scheduleDraw() {
+      drawOverlay();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        drawOverlay();
+      });
+    }
+
+    syncOverlaySize();
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleDraw);
+    chart.timeScale().subscribeSizeChange(() => {
+      syncOverlaySize();
+      scheduleDraw();
+    });
+
+    function shortD(t) {
+      if (typeof t === 'string' && t.length >= 10) return t.slice(2, 10).replace(/-/g, '/');
+      return String(t);
+    }
+
+    function fmtNum(v) {
+      return Number.isInteger(v) ? String(v) : Number(v).toFixed(1).replace(/\.0$/, '');
+    }
+
+    chart.subscribeCrosshairMove((param) => {
+      scheduleDraw();
+      if (!param || !param.time || !param.seriesData) {
+        ohlcBar.textContent = DATA.defaultOhlc;
+        return;
+      }
+      const bar = param.seriesData.get(candleSeries);
+      if (!bar) {
+        ohlcBar.textContent = DATA.defaultOhlc;
+        return;
+      }
+      const vol = param.seriesData.get(volSeries);
+      const pct = bar.open > 0 ? ((bar.close - bar.open) / bar.open * 100) : 0;
+      const volStr = vol && vol.value ? ` 量 ${(vol.value / 1000).toFixed(0)}張` : '';
+      ohlcBar.textContent = `${shortD(param.time)} 開${fmtNum(bar.open)} 高${fmtNum(bar.high)} 低${fmtNum(bar.low)} 收${fmtNum(bar.close)} (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)${volStr}`;
+    });
+
+    function applyRange(mode) {
+      const n = DATA.totalBars;
+      if (mode === 'focus') {
+        chart.timeScale().setVisibleLogicalRange(DATA.focusRange);
+      } else if (mode === 'all') {
+        chart.timeScale().fitContent();
+      } else {
+        const bars = parseInt(mode, 10);
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(-2, n - bars),
+          to: n + 3,
+        });
+      }
+      scheduleDraw();
+    }
+
+    applyRange('focus');
+
+    const btns = document.querySelectorAll('.zbtn');
+    btns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        btns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        applyRange(btn.getAttribute('data-mode'));
+      });
+    });
+
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
+        const w = wrap.clientWidth;
+        if (w > 0) {
+          chart.applyOptions({ width: w });
+          syncOverlaySize();
+          scheduleDraw();
+        }
+      }).observe(wrap);
+    }
+  }
+
+  if (window.LightweightCharts) {
+    init();
+  } else {
+    loadScript('__CDN1__', init, () => {
+      loadScript('__CDN2__', init, init);
+    });
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
 def build_kline_html(
     df_full: pd.DataFrame,
     title: str,
@@ -65,11 +555,7 @@ def build_kline_html(
     exit_lookback_label: int = 10,
     chart_height: int = 380,
 ) -> str:
-    """
-    建構自包含的 TradingView Lightweight Charts K 線圖 HTML。
-    傳入完整歷史 df_full 與 initial_range_idx，開啟時自動放大到指定區間，
-    使用者仍可隨時在手機上雙指縮放與左右滑動檢視全部歷史！
-    """
+    """建構清爽無虛線、以「實線矩形方框」框出箱型整理區的 TradingView Lightweight Charts HTML。"""
     if df_full is None or df_full.empty:
         return "<div style='padding:24px;text-align:center;color:#64748b;'>無圖表資料</div>"
 
@@ -95,67 +581,32 @@ def build_kline_html(
             {
                 "time": d,
                 "value": v,
-                "color": "rgba(239, 68, 68, 0.45)" if is_up else "rgba(16, 185, 129, 0.45)",
+                "color": "rgba(239, 68, 68, 0.42)" if is_up else "rgba(16, 185, 129, 0.42)",
             }
         )
 
-    # 指標線（趨勢通道 + MA 或 MA20）
     lines_payload: List[Dict[str, Any]] = []
-    legend_items: List[Tuple[str, str, bool]] = []  # (color, label, dashed)
+    legend_parts: List[str] = []
+    boxes_payload: List[Dict[str, Any]] = []
+    neck_segments: List[Dict[str, Any]] = []
+    w_overlay_lines: List[Dict[str, Any]] = []
+    markers: List[Dict[str, Any]] = []
 
-    if strategy_type == "trend" and trend_ind_full is not None and not trend_ind_full.empty:
-        ind = trend_ind_full.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
-
-        def _extract_line(col: str) -> List[Dict[str, Any]]:
-            if col not in ind.columns:
-                return []
-            pts = []
-            for d_str, val in zip(ind["date"].astype(str), ind[col]):
+    # 1. 只保留一條平滑乾淨的趨勢均線（不再畫紫色與綠色階梯虛線！）
+    if strategy_type == "trend":
+        legend_parts.append('<span class="lg-item"><span class="lg-box"></span>箱型整理區</span>')
+        if trend_ind_full is not None and not trend_ind_full.empty and "ma_trend" in trend_ind_full.columns:
+            ind = trend_ind_full.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+            ma_pts = []
+            for d_str, val in zip(ind["date"].astype(str), ind["ma_trend"]):
                 fv = _clean_float(val)
                 if fv is not None and d_str in date_to_idx:
-                    pts.append({"time": d_str, "value": fv})
-            return pts
-
-        upper_pts = _extract_line("upper_channel")
-        exit_pts = _extract_line("exit_channel")
-        ma_pts = _extract_line("ma_trend")
-
-        if upper_pts:
-            lines_payload.append(
-                {
-                    "id": "upper",
-                    "data": upper_pts,
-                    "color": "#9333ea",
-                    "lineWidth": 1.5,
-                    "lineStyle": 2,  # Dashed
-                    "lineType": 1,   # WithSteps (水平階梯線，符合突破箱頂定義)
-                }
-            )
-            legend_items.append(("#9333ea", "箱頂線", True))
-        if exit_pts:
-            lines_payload.append(
-                {
-                    "id": "exit",
-                    "data": exit_pts,
-                    "color": "#0d9488",
-                    "lineWidth": 1.5,
-                    "lineStyle": 2,
-                    "lineType": 1,
-                }
-            )
-            legend_items.append(("#0d9488", f"{exit_lookback_label}日防守", True))
-        if ma_pts:
-            lines_payload.append(
-                {
-                    "id": "ma",
-                    "data": ma_pts,
-                    "color": "#2563eb",
-                    "lineWidth": 1.6,
-                    "lineStyle": 0,
-                    "lineType": 0,
-                }
-            )
-            legend_items.append(("#2563eb", trend_ma_label, False))
+                    ma_pts.append({"time": d_str, "value": fv})
+            if ma_pts:
+                lines_payload.append({"data": ma_pts, "color": "#2563eb", "lineWidth": 1.7})
+                legend_parts.append(
+                    f'<span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>{html.escape(trend_ma_label)}</span>'
+                )
     else:
         ma20_series = df["close"].rolling(20, min_periods=5).mean()
         ma20_pts = []
@@ -164,24 +615,58 @@ def build_kline_html(
             if fv is not None:
                 ma20_pts.append({"time": d_str, "value": fv})
         if ma20_pts:
-            lines_payload.append(
-                {
-                    "id": "ma20",
-                    "data": ma20_pts,
-                    "color": "#f59e0b",
-                    "lineWidth": 1.6,
-                    "lineStyle": 0,
-                    "lineType": 0,
-                }
+            lines_payload.append({"data": ma20_pts, "color": "#f59e0b", "lineWidth": 1.6})
+            legend_parts.append(
+                '<span class="lg-item"><span class="lg-dot" style="background:#f59e0b;"></span>MA20</span>'
             )
-            legend_items.append(("#f59e0b", "MA20", False))
 
-    # 水平參考線（PriceLines，標籤精巧停靠在右側價格軸，絕不遮擋 K 棒）
-    price_lines: List[Dict[str, Any]] = []
-    markers: List[Dict[str, Any]] = []
-    w_overlay_lines: List[Dict[str, Any]] = []
+    # 2. 收集「實線箱型整理框」座標（框住突破前 N 日整理區間 [lookback_start .. breakout_prev]）
+    def _add_trend_box(sig: TrendSignal, is_primary: bool) -> None:
+        bh = _clean_float(sig.breakout_level)
+        bl = _clean_float(sig.box_low)
+        if bh is None or bl is None or bh <= 0:
+            return
+        i1 = date_to_idx.get(sig.lookback_start_date, max(0, sig.lookback_start_idx))
+        i2_sig = date_to_idx.get(sig.signal_date, min(n - 1, sig.signal_idx))
+        # 若為已突破訊號，箱型框涵蓋整理區至突破當日（讓使用者一眼看到突破 K 棒衝出方框上緣！）
+        i2 = max(i1 + 1, i2_sig)
+        boxes_payload.append(
+            {
+                "i1": int(i1),
+                "i2": int(i2),
+                "high": bh,
+                "low": bl,
+                "label": f"箱頂 {bh:g}",
+                "primary": bool(is_primary),
+            }
+        )
 
-    # W 底折線與標記
+    if strategy_type == "trend":
+        active_trend_sig = highlight_trend or (
+            focus_trade.trend_signal if (focus_trade and focus_trade.trend_signal) else None
+        )
+        if active_trend_sig is not None:
+            _add_trend_box(active_trend_sig, is_primary=True)
+            # 若是盤後掃描預覽（尚未有實際進出場買賣箭頭），在突破日標示小圓點
+            if focus_trade is None and active_trend_sig.signal_date in date_to_idx:
+                is_trig = active_trend_sig.status == "triggered"
+                if is_trig:
+                    markers.append(
+                        {
+                            "time": active_trend_sig.signal_date,
+                            "position": "aboveBar",
+                            "color": "#4f46e5",
+                            "shape": "circle",
+                            "text": "突破",
+                            "sortKey": (date_to_idx[active_trend_sig.signal_date], 0),
+                        }
+                    )
+        elif trades:
+            for tr in trades:
+                if tr.trend_signal is not None:
+                    _add_trend_box(tr.trend_signal, is_primary=False)
+
+    # 3. W 底折線與局部實線頸線（不橫跨全圖）
     active_w_list: List[WBottomPattern] = []
     if highlight_w is not None:
         active_w_list = [highlight_w]
@@ -189,7 +674,12 @@ def build_kline_html(
         active_w_list = w_patterns
 
     if active_w_list:
-        legend_items.append(("#2563eb", "W底折線", False))
+        legend_parts.append(
+            '<span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>W底結構</span>'
+        )
+        legend_parts.append(
+            '<span class="lg-item"><span class="lg-dot" style="background:#9333ea;"></span>頸線</span>'
+        )
 
     for pat in active_w_list:
         pts_map: Dict[str, float] = {}
@@ -200,25 +690,34 @@ def build_kline_html(
         ]:
             if d_str in date_to_idx and p_val is not None:
                 pts_map[d_str] = p_val
+        end_d = pat.breakout_date if (pat.breakout_date and pat.breakout_date in date_to_idx) else dates_list[-1]
         if pat.breakout_date and pat.breakout_close and pat.breakout_date in date_to_idx:
             bc = _clean_float(pat.breakout_close)
             if bc is not None:
                 pts_map[pat.breakout_date] = bc
 
         if len(pts_map) >= 2:
-            sorted_pts = [
-                {"time": k, "value": pts_map[k]}
-                for k in sorted(pts_map.keys())
-            ]
+            sorted_pts = [{"time": k, "value": pts_map[k]} for k in sorted(pts_map.keys())]
             w_overlay_lines.append(
                 {
                     "data": sorted_pts,
                     "color": "#2563eb",
-                    "lineWidth": 2.4 if highlight_w is not None else 1.8,
+                    "lineWidth": 2.3 if highlight_w is not None else 1.8,
                 }
             )
 
-        # 精巧標記（只有 highlight_w 或數量少時顯示文字，避免擁擠）
+        if pat.l1_date in date_to_idx and end_d in date_to_idx:
+            nk_v = _clean_float(pat.neckline)
+            if nk_v is not None:
+                neck_segments.append(
+                    {
+                        "i1": int(date_to_idx[pat.l1_date]),
+                        "i2": int(date_to_idx[end_d]),
+                        "price": nk_v,
+                        "primary": highlight_w is not None,
+                    }
+                )
+
         show_lbl = highlight_w is not None or len(active_w_list) <= 5
         if pat.l1_date in date_to_idx:
             markers.append(
@@ -254,71 +753,7 @@ def build_kline_html(
                 }
             )
 
-    if highlight_w is not None:
-        neck_v = _clean_float(highlight_w.neckline)
-        l2_v = _clean_float(highlight_w.l2_low)
-        if neck_v is not None:
-            price_lines.append(
-                {
-                    "price": neck_v,
-                    "color": "#9333ea",
-                    "lineWidth": 1.5,
-                    "lineStyle": 2,
-                    "title": "頸線",
-                }
-            )
-        if l2_v is not None:
-            price_lines.append(
-                {
-                    "price": l2_v,
-                    "color": "#2563eb",
-                    "lineWidth": 1.2,
-                    "lineStyle": 3,
-                    "title": "右腳",
-                }
-            )
-
-    # 順勢突破箱頂參考線與突破標記
-    active_trend_sig = highlight_trend or (
-        focus_trade.trend_signal if (focus_trade and focus_trade.trend_signal) else None
-    )
-    if active_trend_sig is not None:
-        brk_v = _clean_float(active_trend_sig.breakout_level)
-        def_v = _clean_float(active_trend_sig.defense_low)
-        if brk_v is not None:
-            price_lines.append(
-                {
-                    "price": brk_v,
-                    "color": "#9333ea",
-                    "lineWidth": 1.5,
-                    "lineStyle": 2,
-                    "title": "箱頂",
-                }
-            )
-        if def_v is not None and focus_trade is None:
-            price_lines.append(
-                {
-                    "price": def_v,
-                    "color": "#0d9488",
-                    "lineWidth": 1.2,
-                    "lineStyle": 2,
-                    "title": "防守",
-                }
-            )
-        if active_trend_sig.signal_date in date_to_idx:
-            is_trig = active_trend_sig.status == "triggered"
-            markers.append(
-                {
-                    "time": active_trend_sig.signal_date,
-                    "position": "aboveBar",
-                    "color": "#9333ea",
-                    "shape": "circle",
-                    "text": "突破" if is_trig else "壓力",
-                    "sortKey": (date_to_idx[active_trend_sig.signal_date], 0),
-                }
-            )
-
-    # 買賣進出場標記（清爽小箭頭 + 簡短文字，不遮擋 K 棒本體）
+    # 4. 買進與出場小箭頭標記
     visible_trades: List[TradeRecord] = []
     if focus_trade is not None:
         visible_trades = [focus_trade]
@@ -326,8 +761,12 @@ def build_kline_html(
         visible_trades = trades
 
     if visible_trades:
-        legend_items.append(("#f97316", "買進", False))
-        legend_items.append(("#0ea5e9", "出場", False))
+        legend_parts.append(
+            '<span class="lg-item"><span class="lg-dot" style="background:#f97316;"></span>買進</span>'
+        )
+        legend_parts.append(
+            '<span class="lg-item"><span class="lg-dot" style="background:#10b981;"></span>出場</span>'
+        )
 
     for tr in visible_trades:
         if tr.entry_date in date_to_idx:
@@ -337,14 +776,14 @@ def build_kline_html(
                     "position": "belowBar",
                     "color": "#f97316",
                     "shape": "arrowUp",
-                    "text": "買" if focus_trade is None else f"買 {tr.entry_price:.0f}",
+                    "text": "買" if focus_trade is None else f"買 {tr.entry_price:g}",
                     "sortKey": (date_to_idx[tr.entry_date], 3),
                 }
             )
         if tr.exit_date in date_to_idx:
             exit_color = "#10b981" if tr.net_return_pct > 0 else "#dc2626"
             exit_txt = (
-                f"{'持倉' if tr.is_open else '出'} {tr.net_return_pct:+.1f}%"
+                f"{'抱' if tr.is_open else '出'} {tr.net_return_pct:+.1f}%"
                 if focus_trade is not None
                 else "出"
             )
@@ -359,60 +798,21 @@ def build_kline_html(
                 }
             )
 
-    # 若聚焦單筆交易，補上乾淨的右側價軸虛線（進場 / 出場價）
-    if focus_trade is not None:
-        en_v = _clean_float(focus_trade.entry_price)
-        ex_v = _clean_float(focus_trade.exit_price)
-        if en_v is not None:
-            price_lines.append(
-                {
-                    "price": en_v,
-                    "color": "#f97316",
-                    "lineWidth": 1.0,
-                    "lineStyle": 3,
-                    "title": "買",
-                }
-            )
-        if ex_v is not None and ex_v != en_v:
-            price_lines.append(
-                {
-                    "price": ex_v,
-                    "color": "#10b981" if focus_trade.net_return_pct > 0 else "#dc2626",
-                    "lineWidth": 1.0,
-                    "lineStyle": 3,
-                    "title": "出",
-                }
-            )
-
-    # Lightweight Charts 強制要求 markers 依時間遞增排序
     markers.sort(key=lambda m: m["sortKey"])
-    clean_markers = [
-        {k: v for k, v in m.items() if k != "sortKey"} for m in markers
-    ]
+    clean_markers = [{k: v for k, v in m.items() if k != "sortKey"} for m in markers]
 
-    # 計算預設放大區間（Logical Range，讓使用者一打開就看到聚焦的圖形，同時可自由滑出看全部歷史）
     if initial_range_idx is not None:
         r_from = max(0, int(initial_range_idx[0]))
         r_to = min(n - 1, int(initial_range_idx[1]))
     else:
         r_from = max(0, n - 75)
         r_to = n - 1
-    # 右側留 4 根空白緩衝讓最後標記與價軸不會貼死邊緣
     focus_range = {"from": r_from - 2, "to": r_to + 4}
 
-    # 最新一日預設 OHLC 顯示
     last_bar = candles[-1]
     default_ohlc_text = (
         f"{_short_date(last_bar['time'])}  "
         f"開 {last_bar['open']:g}  高 {last_bar['high']:g}  低 {last_bar['low']:g}  收 {last_bar['close']:g}"
-    )
-
-    legend_html = "".join(
-        f'<span class="lg-item">'
-        f'<span class="lg-dot" style="background:{color};{"border-top:2px dashed " + color + ";background:transparent;height:0;border-radius:0;width:12px;" if dashed else ""}"></span>'
-        f"{html.escape(label)}"
-        f"</span>"
-        for color, label, dashed in legend_items
     )
 
     payload = {
@@ -420,342 +820,188 @@ def build_kline_html(
         "volumes": volumes,
         "lines": lines_payload,
         "wLines": w_overlay_lines,
+        "boxes": boxes_payload,
+        "neckSegments": neck_segments,
         "markers": clean_markers,
-        "priceLines": price_lines,
         "focusRange": focus_range,
         "totalBars": n,
         "chartHeight": chart_height,
         "defaultOhlc": default_ohlc_text,
     }
-    payload_json = json.dumps(payload, ensure_ascii=False)
-    safe_title = html.escape(title)
 
-    return f"""<!DOCTYPE html>
+    return (
+        _KLINE_HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
+        .replace("__HEIGHT__", str(chart_height))
+        .replace("__DEFAULT_OHLC__", html.escape(default_ohlc_text))
+        .replace("__LEGEND_HTML__", "".join(legend_parts))
+        .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        .replace("__CDN1__", _LWC_PRIMARY_CDN)
+        .replace("__CDN2__", _LWC_FALLBACK_CDN)
+    )
+
+
+_EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
     background: transparent;
     color: #0f172a;
     overflow: hidden;
-  }}
-  .card {{
+  }
+  .card {
     background: #ffffff;
     border: 1px solid #e2e8f0;
     border-radius: 12px;
     overflow: hidden;
-  }}
-  .hdr {{
+  }
+  .hdr {
     padding: 8px 10px 6px 10px;
     border-bottom: 1px solid #f1f5f9;
     background: #f8fafc;
-  }}
-  .hdr-top {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    flex-wrap: wrap;
-  }}
-  .hdr-title {{
+  }
+  .hdr-title {
     font-size: 13px;
     font-weight: 700;
     color: #0f172a;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }}
-  .btn-group {{
-    display: flex;
-    gap: 4px;
-    flex-shrink: 0;
-  }}
-  .zbtn {{
-    border: 1px solid #cbd5e1;
-    background: #ffffff;
-    color: #334155;
-    border-radius: 6px;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 7px;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }}
-  .zbtn:active, .zbtn.active {{
-    background: #2563eb;
-    color: #ffffff;
-    border-color: #2563eb;
-  }}
-  .ohlc-bar {{
-    font-size: 11px;
-    color: #475569;
-    margin-top: 4px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-height: 16px;
-  }}
-  .lg-row {{
+  }
+  .lg-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 10px;
-    margin-top: 4px;
-  }}
-  .lg-item {{
+    gap: 10px;
+    margin-top: 3px;
+  }
+  .lg-item {
     display: inline-flex;
     align-items: center;
     gap: 4px;
     font-size: 10.5px;
     color: #475569;
-  }}
-  .lg-dot {{
+  }
+  .lg-dot {
     width: 8px;
     height: 8px;
     border-radius: 99px;
     display: inline-block;
-  }}
-  #chart-wrap {{
-    position: relative;
+  }
+  #eq-wrap {
     width: 100%;
-    height: {chart_height}px;
+    height: __HEIGHT__px;
     touch-action: pan-y;
-  }}
-  .fallback-msg {{
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    height: {chart_height}px;
-    color: #64748b;
-    font-size: 13px;
-    padding: 16px;
-    text-align: center;
-  }}
+  }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="hdr">
-    <div class="hdr-top">
-      <div class="hdr-title">{safe_title}</div>
-      <div class="btn-group">
-        <button class="zbtn active" data-mode="focus">聚焦</button>
-        <button class="zbtn" data-mode="65">3月</button>
-        <button class="zbtn" data-mode="130">6月</button>
-        <button class="zbtn" data-mode="250">1年</button>
-        <button class="zbtn" data-mode="all">全覽</button>
-      </div>
+    <div class="hdr-title">__TITLE__</div>
+    <div class="lg-row">
+      <span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>策略淨值</span>
+      __BM_LEGEND__
+      <span class="lg-item"><span class="lg-dot" style="background:#ef4444;"></span>回撤(%)</span>
     </div>
-    <div class="ohlc-bar" id="ohlc-bar">{html.escape(default_ohlc_text)}</div>
-    <div class="lg-row">{legend_html}</div>
   </div>
-  <div id="chart-wrap"></div>
+  <div id="eq-wrap"></div>
 </div>
-
 <script>
-(function() {{
-  const DATA = {payload_json};
-
-  function loadScript(src, onOk, onErr) {{
+(function() {
+  const DATA = __PAYLOAD_JSON__;
+  function loadScript(src, onOk, onErr) {
     const s = document.createElement('script');
     s.src = src;
     s.async = true;
     s.onload = onOk;
     s.onerror = onErr;
     document.head.appendChild(s);
-  }}
-
-  function init() {{
-    const container = document.getElementById('chart-wrap');
-    const ohlcBar = document.getElementById('ohlc-bar');
-    if (!window.LightweightCharts) {{
-      container.innerHTML = '<div class="fallback-msg">圖表套件載入失敗，請檢查網路連線後重新整理頁面。</div>';
-      return;
-    }}
-
-    const chart = LightweightCharts.createChart(container, {{
+  }
+  function init() {
+    const container = document.getElementById('eq-wrap');
+    if (!window.LightweightCharts) return;
+    const chart = LightweightCharts.createChart(container, {
       width: container.clientWidth,
       height: DATA.chartHeight,
-      layout: {{
-        background: {{ type: 'solid', color: '#ffffff' }},
+      layout: {
+        background: { type: 'solid', color: '#ffffff' },
         textColor: '#334155',
         fontSize: 11,
-      }},
-      grid: {{
-        vertLines: {{ color: '#f1f5f9' }},
-        horzLines: {{ color: '#f1f5f9' }},
-      }},
-      crosshair: {{
-        mode: LightweightCharts.CrosshairMode.Normal,
-        vertLine: {{ color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' }},
-        horzLine: {{ color: '#94a3b8', width: 1, style: 3, labelBackgroundColor: '#334155' }},
-      }},
-      rightPriceScale: {{
+      },
+      grid: {
+        vertLines: { color: '#f8fafc' },
+        horzLines: { color: '#f1f5f9' },
+      },
+      rightPriceScale: {
         borderColor: '#e2e8f0',
-        autoScale: true,
-        scaleMargins: {{ top: 0.14, bottom: 0.25 }},
-      }},
-      timeScale: {{
+        scaleMargins: { top: 0.08, bottom: 0.30 },
+      },
+      timeScale: {
         borderColor: '#e2e8f0',
         timeVisible: false,
-        rightOffset: 4,
-        barSpacing: 8,
-        minBarSpacing: 1.5,
-      }},
-      handleScroll: {{
+      },
+      handleScroll: {
         mouseWheel: true,
         pressedMouseMove: true,
         horzTouchDrag: true,
         vertTouchDrag: false,
-      }},
-      handleScale: {{
-        axisPressedMouseMove: true,
+      },
+      handleScale: {
         mouseWheel: true,
         pinch: true,
-      }},
-    }});
+      },
+    });
 
-    // 成交量放在底部 20% 獨立比例尺
-    const volSeries = chart.addHistogramSeries({{
-      priceFormat: {{ type: 'volume' }},
-      priceScaleId: 'vol',
+    const ddSeries = chart.addAreaSeries({
+      priceScaleId: 'dd',
+      lineColor: 'rgba(239, 68, 68, 0.75)',
+      topColor: 'rgba(239, 68, 68, 0.02)',
+      bottomColor: 'rgba(239, 68, 68, 0.22)',
+      lineWidth: 1.2,
       lastValueVisible: false,
       priceLineVisible: false,
-    }});
-    chart.priceScale('vol').applyOptions({{
-      scaleMargins: {{ top: 0.80, bottom: 0.0 }},
-    }});
-    volSeries.setData(DATA.volumes);
+    });
+    chart.priceScale('dd').applyOptions({
+      scaleMargins: { top: 0.74, bottom: 0.0 },
+    });
+    ddSeries.setData(DATA.dd);
 
-    // K 線本體（台股紅漲綠跌）
-    const candleSeries = chart.addCandlestickSeries({{
-      upColor: '#ef4444',
-      downColor: '#10b981',
-      borderUpColor: '#ef4444',
-      borderDownColor: '#10b981',
-      wickUpColor: '#ef4444',
-      wickDownColor: '#10b981',
-    }});
-    candleSeries.setData(DATA.candles);
-
-    // 指標線（均線 / 箱頂線 / 防守線）
-    for (const ln of DATA.lines) {{
-      const s = chart.addLineSeries({{
-        color: ln.color,
-        lineWidth: ln.lineWidth,
-        lineStyle: ln.lineStyle,
-        lineType: ln.lineType || 0,
-        lastValueVisible: false,
-        priceLineVisible: false,
-        crosshairMarkerVisible: false,
-      }});
-      s.setData(ln.data);
-    }}
-
-    // W 底折線
-    for (const wl of DATA.wLines) {{
-      const s = chart.addLineSeries({{
-        color: wl.color,
-        lineWidth: wl.lineWidth,
+    if (DATA.bm && DATA.bm.length > 0) {
+      const bmSeries = chart.addLineSeries({
+        color: '#94a3b8',
+        lineWidth: 1.4,
         lineStyle: 0,
         lastValueVisible: false,
         priceLineVisible: false,
-        crosshairMarkerVisible: false,
-      }});
-      s.setData(wl.data);
-    }}
+      });
+      bmSeries.setData(DATA.bm);
+    }
 
-    // 關鍵水平價位虛線（標籤停靠右側價格軸）
-    for (const pl of DATA.priceLines) {{
-      candleSeries.createPriceLine({{
-        price: pl.price,
-        color: pl.color,
-        lineWidth: pl.lineWidth,
-        lineStyle: pl.lineStyle,
-        axisLabelVisible: true,
-        title: pl.title,
-      }});
-    }}
+    const eqSeries = chart.addLineSeries({
+      color: '#2563eb',
+      lineWidth: 2.2,
+      lastValueVisible: true,
+      priceLineVisible: false,
+    });
+    eqSeries.setData(DATA.eq);
+    chart.timeScale().fitContent();
 
-    // 精巧事件標記
-    if (DATA.markers && DATA.markers.length > 0) {{
-      candleSeries.setMarkers(DATA.markers);
-    }}
-
-    function shortD(t) {{
-      if (typeof t === 'string' && t.length >= 10) return t.slice(2, 10).replace(/-/g, '/');
-      return String(t);
-    }}
-
-    function fmtNum(v) {{
-      return Number.isInteger(v) ? String(v) : Number(v).toFixed(1).replace(/\\.0$/, '');
-    }}
-
-    // 十字線移動即時更新頂部價量列
-    chart.subscribeCrosshairMove((param) => {{
-      if (!param || !param.time || !param.seriesData) {{
-        ohlcBar.textContent = DATA.defaultOhlc;
-        return;
-      }}
-      const bar = param.seriesData.get(candleSeries);
-      if (!bar) {{
-        ohlcBar.textContent = DATA.defaultOhlc;
-        return;
-      }}
-      const vol = param.seriesData.get(volSeries);
-      const pct = bar.open > 0 ? ((bar.close - bar.open) / bar.open * 100) : 0;
-      const volStr = vol && vol.value ? ` 量 ${{(vol.value / 1000).toFixed(0)}}張` : '';
-      ohlcBar.textContent = `${{shortD(param.time)}} 開${{fmtNum(bar.open)}} 高${{fmtNum(bar.high)}} 低${{fmtNum(bar.low)}} 收${{fmtNum(bar.close)}} (${{pct >= 0 ? '+' : ''}}${{pct.toFixed(1)}}%)${{volStr}}`;
-    }});
-
-    function applyRange(mode) {{
-      const n = DATA.totalBars;
-      if (mode === 'focus') {{
-        chart.timeScale().setVisibleLogicalRange(DATA.focusRange);
-      }} else if (mode === 'all') {{
-        chart.timeScale().fitContent();
-      }} else {{
-        const bars = parseInt(mode, 10);
-        chart.timeScale().setVisibleLogicalRange({{
-          from: Math.max(-2, n - bars),
-          to: n + 3,
-        }});
-      }}
-    }}
-
-    applyRange('focus');
-
-    // 頂部一鍵縮放按鈕
-    const btns = document.querySelectorAll('.zbtn');
-    btns.forEach((btn) => {{
-      btn.addEventListener('click', () => {{
-        btns.forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        applyRange(btn.getAttribute('data-mode'));
-      }});
-    }});
-
-    // 自動響應手機旋轉或寬度變化
-    if (window.ResizeObserver) {{
-      new ResizeObserver(() => {{
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
         const w = container.clientWidth;
-        if (w > 0) chart.applyOptions({{ width: w }});
-      }}).observe(container);
-    }}
-  }}
-
-  if (window.LightweightCharts) {{
+        if (w > 0) chart.applyOptions({ width: w });
+      }).observe(container);
+    }
+  }
+  if (window.LightweightCharts) {
     init();
-  }} else {{
-    loadScript('{_LWC_PRIMARY_CDN}', init, () => {{
-      loadScript('{_LWC_FALLBACK_CDN}', init, init);
-    }});
-  }}
-}})();
+  } else {
+    loadScript('__CDN1__', init, () => {
+      loadScript('__CDN2__', init, init);
+    });
+  }
+})();
 </script>
 </body>
 </html>
@@ -772,9 +1018,7 @@ def build_equity_html(
         return "<div style='padding:20px;text-align:center;color:#64748b;'>無資金曲線資料</div>"
 
     df = equity_df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
-    eq_data = []
-    bm_data = []
-    dd_data = []
+    eq_data, bm_data, dd_data = [], [], []
     has_bm = "benchmark_equity" in df.columns
 
     for row in df.itertuples(index=False):
@@ -796,180 +1040,20 @@ def build_equity_html(
         "dd": dd_data,
         "chartHeight": chart_height,
     }
-    payload_json = json.dumps(payload, ensure_ascii=False)
-    safe_title = html.escape(title)
     bm_legend = (
         '<span class="lg-item"><span class="lg-dot" style="background:#94a3b8;"></span>買進持有</span>'
         if bm_data
         else ""
     )
 
-    return f"""<!DOCTYPE html>
-<html lang="zh-Hant">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
-    background: transparent;
-    color: #0f172a;
-    overflow: hidden;
-  }}
-  .card {{
-    background: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 12px;
-    overflow: hidden;
-  }}
-  .hdr {{
-    padding: 8px 10px 6px 10px;
-    border-bottom: 1px solid #f1f5f9;
-    background: #f8fafc;
-  }}
-  .hdr-title {{
-    font-size: 13px;
-    font-weight: 700;
-    color: #0f172a;
-  }}
-  .lg-row {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 3px;
-  }}
-  .lg-item {{
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 10.5px;
-    color: #475569;
-  }}
-  .lg-dot {{
-    width: 8px;
-    height: 8px;
-    border-radius: 99px;
-    display: inline-block;
-  }}
-  #eq-wrap {{
-    width: 100%;
-    height: {chart_height}px;
-    touch-action: pan-y;
-  }}
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="hdr">
-    <div class="hdr-title">{safe_title}</div>
-    <div class="lg-row">
-      <span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>策略淨值</span>
-      {bm_legend}
-      <span class="lg-item"><span class="lg-dot" style="background:#ef4444;"></span>回撤(%)</span>
-    </div>
-  </div>
-  <div id="eq-wrap"></div>
-</div>
-<script>
-(function() {{
-  const DATA = {payload_json};
-  function loadScript(src, onOk, onErr) {{
-    const s = document.createElement('script');
-    s.src = src;
-    s.async = true;
-    s.onload = onOk;
-    s.onerror = onErr;
-    document.head.appendChild(s);
-  }}
-  function init() {{
-    const container = document.getElementById('eq-wrap');
-    if (!window.LightweightCharts) return;
-    const chart = LightweightCharts.createChart(container, {{
-      width: container.clientWidth,
-      height: DATA.chartHeight,
-      layout: {{
-        background: {{ type: 'solid', color: '#ffffff' }},
-        textColor: '#334155',
-        fontSize: 11,
-      }},
-      grid: {{
-        vertLines: {{ color: '#f1f5f9' }},
-        horzLines: {{ color: '#f1f5f9' }},
-      }},
-      rightPriceScale: {{
-        borderColor: '#e2e8f0',
-        scaleMargins: {{ top: 0.08, bottom: 0.30 }},
-      }},
-      timeScale: {{
-        borderColor: '#e2e8f0',
-        timeVisible: false,
-      }},
-      handleScroll: {{
-        mouseWheel: true,
-        pressedMouseMove: true,
-        horzTouchDrag: true,
-        vertTouchDrag: false,
-      }},
-      handleScale: {{
-        mouseWheel: true,
-        pinch: true,
-      }},
-    }});
-
-    const ddSeries = chart.addAreaSeries({{
-      priceScaleId: 'dd',
-      lineColor: 'rgba(239, 68, 68, 0.75)',
-      topColor: 'rgba(239, 68, 68, 0.02)',
-      bottomColor: 'rgba(239, 68, 68, 0.22)',
-      lineWidth: 1.2,
-      lastValueVisible: false,
-      priceLineVisible: false,
-    }});
-    chart.priceScale('dd').applyOptions({{
-      scaleMargins: {{ top: 0.74, bottom: 0.0 }},
-    }});
-    ddSeries.setData(DATA.dd);
-
-    if (DATA.bm && DATA.bm.length > 0) {{
-      const bmSeries = chart.addLineSeries({{
-        color: '#94a3b8',
-        lineWidth: 1.4,
-        lineStyle: 2,
-        lastValueVisible: false,
-        priceLineVisible: false,
-      }});
-      bmSeries.setData(DATA.bm);
-    }}
-
-    const eqSeries = chart.addLineSeries({{
-      color: '#2563eb',
-      lineWidth: 2.2,
-      lastValueVisible: true,
-      priceLineVisible: false,
-    }});
-    eqSeries.setData(DATA.eq);
-    chart.timeScale().fitContent();
-
-    if (window.ResizeObserver) {{
-      new ResizeObserver(() => {{
-        const w = container.clientWidth;
-        if (w > 0) chart.applyOptions({{ width: w }});
-      }}).observe(container);
-    }}
-  }}
-  if (window.LightweightCharts) {{
-    init();
-  }} else {{
-    loadScript('{_LWC_PRIMARY_CDN}', init, () => {{
-      loadScript('{_LWC_FALLBACK_CDN}', init, init);
-    }});
-  }}
-}})();
-</script>
-</body>
-</html>
-"""
+    return (
+        _EQUITY_HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
+        .replace("__HEIGHT__", str(chart_height))
+        .replace("__BM_LEGEND__", bm_legend)
+        .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+        .replace("__CDN1__", _LWC_PRIMARY_CDN)
+        .replace("__CDN2__", _LWC_FALLBACK_CDN)
+    )
 
 
 def render_kline_chart(
@@ -987,7 +1071,6 @@ def render_kline_chart(
     exit_lookback_label: int = 10,
     chart_height: int = 380,
 ) -> None:
-    """在 Streamlit 中渲染手機友善 TradingView Lightweight Charts K 線圖。"""
     html_str = build_kline_html(
         df_full=df_full,
         title=title,
@@ -1003,7 +1086,6 @@ def render_kline_chart(
         exit_lookback_label=exit_lookback_label,
         chart_height=chart_height,
     )
-    # 預留標題列高度（約 82px）避免 iframe 裁切或出現內部捲軸
     components.html(html_str, height=chart_height + 92, scrolling=False)
 
 
@@ -1012,7 +1094,6 @@ def render_equity_chart(
     title: str = "策略資金曲線與回撤",
     chart_height: int = 290,
 ) -> None:
-    """在 Streamlit 中渲染手機友善 TradingView Lightweight Charts 資金淨值圖。"""
     html_str = build_equity_html(
         equity_df=equity_df,
         title=title,
