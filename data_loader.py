@@ -88,11 +88,12 @@ def _clean_ohlcv_df(raw_hist: pd.DataFrame, end_date: str) -> pd.DataFrame:
 def _fetch_from_yfinance(
     code: str, start_date: str, end_date: str
 ) -> Tuple[pd.DataFrame, str]:
-    """從 yfinance 抓取單檔還原權息日 K（auto_adjust=True），自動嘗試 .TW 與 .TWO。"""
+    """從 yfinance 抓取單檔還原權息日 K（auto_adjust=True），支援個股 (.TW/.TWO) 與指數 (^TWII)。"""
     end_dt = dt.date.fromisoformat(end_date) + dt.timedelta(days=2)
     end_exclusive = end_dt.isoformat()
 
-    for yf_sym in candidate_yf_symbols(code):
+    syms = [code.strip().upper()] if code.strip().startswith("^") else candidate_yf_symbols(code)
+    for yf_sym in syms:
         try:
             ticker = yf.Ticker(yf_sym)
             hist = ticker.history(
@@ -419,3 +420,55 @@ def batch_load_stock_data(
         return result_map
     finally:
         conn.close()
+
+
+def load_market_regime(
+    start_date: str = "2020-01-01",
+    end_date: Optional[str] = None,
+    ma_period: int = 60,
+    force_refresh: bool = False,
+) -> Tuple[Dict[str, bool], Dict[str, object]]:
+    """
+    載入台股加權指數（^TWII，失敗時優雅備援 0050）並計算逐日是否站上季線（MA60）。
+    往前多抓 150 個日曆日確保回測起始日當天季線即已完成暖機（無 NaN 空窗期）。
+
+    回傳:
+        (bull_map, latest_info)
+        - bull_map: {date_str: True(多頭可開新倉) | False(空頭防禦休兵)}
+        - latest_info: {"symbol", "date", "close", "ma", "is_bull"}
+    """
+    today_str = dt.date.today().isoformat()
+    end_s = end_date or today_str
+    warm_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=150)).isoformat()
+
+    mkt_df = load_stock_data("^TWII", start_date=warm_start, end_date=end_s, force_refresh=force_refresh)
+    used_sym = "加權指數 ^TWII"
+    if mkt_df.empty:
+        mkt_df = load_stock_data("0050", start_date=warm_start, end_date=end_s, force_refresh=force_refresh)
+        used_sym = "0050 台灣50"
+
+    if mkt_df.empty:
+        return {}, {"symbol": used_sym, "date": "", "close": 0.0, "ma": 0.0, "is_bull": True}
+
+    mkt_df = mkt_df.sort_values("date").reset_index(drop=True)
+    ma_s = mkt_df["close"].rolling(window=ma_period, min_periods=min(20, ma_period)).mean()
+
+    bull_map: Dict[str, bool] = {}
+    for d_str, c_val, m_val in zip(mkt_df["date"].astype(str), mkt_df["close"], ma_s):
+        if pd.isna(m_val):
+            bull_map[d_str] = True
+        else:
+            bull_map[d_str] = bool(float(c_val) >= float(m_val))
+
+    last_idx = len(mkt_df) - 1
+    last_d = str(mkt_df["date"].iloc[last_idx])
+    last_c = round(float(mkt_df["close"].iloc[last_idx]), 1)
+    last_m = round(float(ma_s.iloc[last_idx]), 1) if not pd.isna(ma_s.iloc[last_idx]) else last_c
+    latest_info = {
+        "symbol": used_sym,
+        "date": last_d,
+        "close": last_c,
+        "ma": last_m,
+        "is_bull": bull_map.get(last_d, True),
+    }
+    return bull_map, latest_info

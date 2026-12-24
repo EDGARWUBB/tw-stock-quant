@@ -31,6 +31,8 @@ class BacktestConfig:
     position_pct: float = 100.0         # 單股回測單筆投入比例 (%)
     fee_discount: float = 0.28          # 券商手續費折數（2.8 折填 0.28）
     slippage_pct: float = 0.1           # 單邊滑價 (%)
+    # 大盤環境保護傘（台股加權指數 ^TWII 站上季線 60MA 才開新倉）
+    use_market_filter: bool = True
     # 通用進場保護與風控
     use_chase_filter: bool = True       # 隔日開盤跳空過高不追買
     max_next_open_gap_pct: float = 5.0  # 隔日開盤相對突破日收盤跳空上限 (%)
@@ -162,6 +164,7 @@ def simulate_stock_trades(
     w_config: WBottomConfig,
     bt_config: BacktestConfig,
     trend_config: Optional[TrendBreakoutConfig] = None,
+    market_bull_map: Optional[Dict[str, bool]] = None,
 ) -> Dict:
     """對單一檔台股執行指定純做多策略（順勢突破 或 W底突破）回測。"""
     clean_code = normalize_code(code)
@@ -201,6 +204,7 @@ def simulate_stock_trades(
     pending_latest_signals = []
     skipped_limit_up = 0
     skipped_chase = 0
+    skipped_bear_market = 0
     occupied_until_idx = -1
 
     triggered_w: List[WBottomPattern] = []
@@ -217,6 +221,13 @@ def simulate_stock_trades(
         for sig in triggered_trend:
             sig_idx = sig.signal_idx
             if sig_idx <= occupied_until_idx:
+                continue
+            if (
+                bt_config.use_market_filter
+                and market_bull_map is not None
+                and not market_bull_map.get(sig.signal_date, True)
+            ):
+                skipped_bear_market += 1
                 continue
             if sig_idx + 1 >= n:
                 pending_latest_signals.append(sig)
@@ -339,6 +350,14 @@ def simulate_stock_trades(
         for pat in triggered_w:
             sig_idx = pat.breakout_idx
             if sig_idx is None or sig_idx <= occupied_until_idx:
+                continue
+            sig_d = pat.breakout_date or str(dates[sig_idx])
+            if (
+                bt_config.use_market_filter
+                and market_bull_map is not None
+                and not market_bull_map.get(sig_d, True)
+            ):
+                skipped_bear_market += 1
                 continue
             if sig_idx + 1 >= n:
                 pending_latest_signals.append(pat)
@@ -508,6 +527,7 @@ def simulate_stock_trades(
         "pending_latest_signals": pending_latest_signals,
         "skipped_limit_up": skipped_limit_up,
         "skipped_chase": skipped_chase,
+        "skipped_bear_market": skipped_bear_market,
         "equity_df": equity_df,
         "metrics": metrics,
     }
@@ -564,8 +584,9 @@ def run_portfolio_backtest(
     bt_config: BacktestConfig,
     trend_config: Optional[TrendBreakoutConfig] = None,
     max_positions: int = 5,
+    market_bull_map: Optional[Dict[str, bool]] = None,
 ) -> Dict:
-    """多檔股票池批次回測（支援順勢突破與 W 底雙策略）。"""
+    """多檔股票池批次回測（支援順勢突破與 W 底雙策略 + 大盤季線保護傘）。"""
     all_trades: List[TradeRecord] = []
     per_stock_rows = []
     all_dates_set = set()
@@ -573,7 +594,14 @@ def run_portfolio_backtest(
     for code, df in stock_dfs.items():
         if df is None or df.empty:
             continue
-        res = simulate_stock_trades(code, df, w_config, bt_config, trend_config=trend_config)
+        res = simulate_stock_trades(
+            code,
+            df,
+            w_config,
+            bt_config,
+            trend_config=trend_config,
+            market_bull_map=market_bull_map,
+        )
         st_trades: List[TradeRecord] = res["trades"]
         all_trades.extend(st_trades)
         all_dates_set.update(df["date"].astype(str).tolist())

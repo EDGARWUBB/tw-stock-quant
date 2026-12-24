@@ -18,7 +18,7 @@ from backtester import (
     trades_to_dataframe,
 )
 from charts import render_equity_chart, render_kline_chart
-from data_loader import batch_load_stock_data, load_stock_data
+from data_loader import batch_load_stock_data, load_market_regime, load_stock_data
 from patterns.trend_breakout import TrendBreakoutConfig, compute_trend_indicators
 from patterns.w_bottom import WBottomConfig
 from scanner import scan_daily_signals
@@ -138,6 +138,11 @@ with h_c2:
     strategy_type = "trend" if strategy_choice.startswith("🚀") else "w_bottom"
 with h_c3:
     with st.popover("⚙️ 參數", use_container_width=True):
+        use_market_filter = st.checkbox(
+            "☂️ 大盤季線保護傘（加權 ≥ MA60 才開新倉）",
+            value=True,
+            help="台股加權指數 (^TWII) 跌破季線時暫停開新倉，躲過系統性空頭假突破；既有持倉照常走停損停利。",
+        )
         min_lots_filter = st.slider("💧 最低均量門檻 (張)", 200, 5000, 1000, 100)
         use_liquidity_filter = True
         min_turnover_m_filter = 50  # 自動保留成交值 >= 5,000 萬高價股
@@ -228,6 +233,7 @@ bt_cfg = BacktestConfig(
     position_pct=100.0,
     fee_discount=float(fee_discount),
     slippage_pct=float(slippage_pct),
+    use_market_filter=use_market_filter,
     use_chase_filter=use_chase_filter,
     max_next_open_gap_pct=float(max_next_open_gap_pct),
     max_entry_chase_pct=float(max_entry_chase_pct),
@@ -248,6 +254,10 @@ bt_cfg = BacktestConfig(
 start_str = start_date_val.isoformat()
 end_str = end_date_val.isoformat()
 default_pool_str = ", ".join(DEFAULT_STOCK_POOL.keys())
+
+market_bull_map, market_latest = load_market_regime(
+    start_date=start_str, end_date=end_str, ma_period=60
+)
 
 # ---------------- 精簡 3 分頁 ----------------
 tab1, tab2, tab3 = st.tabs(["📊 看圖", "🔍 找標的", "🗂️ 統計"])
@@ -290,7 +300,12 @@ with tab1:
             st.error(f"查無 `{target_code}` 資料")
         else:
             res = simulate_stock_trades(
-                target_code, df_single, w_cfg, bt_cfg, trend_config=trend_cfg
+                target_code,
+                df_single,
+                w_cfg,
+                bt_cfg,
+                trend_config=trend_cfg,
+                market_bull_map=market_bull_map,
             )
             m = res["metrics"]
             trades_list: List[TradeRecord] = res["trades"]
@@ -509,6 +524,15 @@ with tab2:
         sig_lookup_cached = st.session_state["scan_lookup"]
         univ_cnt, loaded_cnt = st.session_state.get("scan_summary", (0, len(scan_dfs_cached)))
 
+        if market_latest.get("close", 0) > 0:
+            is_mkt_bull = bool(market_latest.get("is_bull", True))
+            mkt_tag = (
+                f"🟢 {market_latest['symbol']} {market_latest['close']:,.0f} ≥ 季線 {market_latest['ma']:,.0f}（多頭可操作）"
+                if is_mkt_bull
+                else f"🔴 {market_latest['symbol']} {market_latest['close']:,.0f} < 季線 {market_latest['ma']:,.0f}（保護傘啟動：建議觀望）"
+            )
+            st.caption(mkt_tag)
+
         st.markdown(
             f'<div class="scan-pill">母體 <b>{univ_cnt}</b> 檔 → 有量 <b>{loaded_cnt}</b> 檔 ｜ '
             f"突破 <b>{len(df_b)}</b> ｜ 觀察 <b>{len(df_w)}</b></div>",
@@ -609,7 +633,12 @@ with tab3:
         )
         prog.progress(0.96, text="模擬交易中...")
         st.session_state["port_res"] = run_portfolio_backtest(
-            stock_dfs_bt, w_cfg, bt_cfg, trend_config=trend_cfg, max_positions=max_positions
+            stock_dfs_bt,
+            w_cfg,
+            bt_cfg,
+            trend_config=trend_cfg,
+            max_positions=max_positions,
+            market_bull_map=market_bull_map,
         )
         prog.empty()
         st.session_state["port_strat"] = strategy_type
