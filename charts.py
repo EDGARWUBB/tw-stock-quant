@@ -1,11 +1,11 @@
 """
-手機優先 TradingView Lightweight Charts（v4.2.1）互動圖表模組（清爽實線箱型框版）。
+手機優先 TradingView Lightweight Charts（v4.2.1）互動圖表模組（清爽實線箱型框 + 獨立雙圖同步資金／回撤座標軸版）。
 
-核心視覺設計：
-- 徹底移除整張圖密密麻麻的階梯虛線與橫跨全螢幕的水平虛線。
-- 順勢突破模式：直接在 Canvas 圖層用「實線矩形方框 + 淡色半透明底」把突破前的 N 日箱型整理區完整框起來，
-  並隨手機單指滑動、雙指縮放 60fps 即時同步，左上角附精巧「箱頂價」小標籤（完全不擋突破 K 棒與買賣點）。
-- W 底模式：以俐落藍色折線畫出 L1 -> 頸 -> L2 -> 突破，並只在該型態區間內畫出局部頸線，不橫跨全圖。
+核心視覺與工程修正：
+1. K 線圖：實線矩形箱型框 + 局部 W 底頸線，當聚焦歷史舊交易時自動於表頭提示「歷史特寫區間 vs 最新日收盤價」，避免表頭與畫面價格錯位誤讀。
+2. 資金與回撤圖：徹底拆分為「上方淨值／累積報酬圖」與「下方獨立回撤 (%) 副圖」雙實例時間軸 1:1 同步，
+   杜絕共用單一座標軸向下外推產生 `-2,000,000%` 的錯誤刻度，並提供「報酬%／對數淨值／僅看策略」一鍵切換，解決台積電 B&H +1000% 壓扁策略曲線問題。
+3. 參數熱力圖：交易筆數 < 30 筆的低樣本網格一律強制灰階虛線淡化並標註 `⚠️低樣本`，防止極小樣本的高 PF 誘使過度擬合選參。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import streamlit.components.v1 as components
 
-from backtester import TradeRecord
+from backtester import MIN_RELIABLE_SAMPLE_SIZE, TradeRecord
 from patterns.trend_breakout import TrendSignal
 from patterns.w_bottom import WBottomPattern
 
@@ -120,6 +120,17 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     text-overflow: ellipsis;
     min-height: 16px;
   }
+  .hist-tag {
+    display: inline-block;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    border-radius: 4px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    margin-right: 5px;
+  }
   .lg-row {
     display: flex;
     flex-wrap: wrap;
@@ -182,14 +193,14 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="hdr-top">
       <div class="hdr-title">__TITLE__</div>
       <div class="btn-group">
-        <button class="zbtn active" data-mode="focus">聚焦</button>
+        <button class="zbtn" data-mode="focus">聚焦</button>
         <button class="zbtn" data-mode="65">3月</button>
         <button class="zbtn" data-mode="130">6月</button>
         <button class="zbtn" data-mode="250">1年</button>
         <button class="zbtn" data-mode="all">全覽</button>
       </div>
     </div>
-    <div class="ohlc-bar" id="ohlc-bar">__DEFAULT_OHLC__</div>
+    <div class="ohlc-bar" id="ohlc-bar"></div>
     <div class="lg-row">__LEGEND_HTML__</div>
   </div>
   <div id="chart-wrap">
@@ -231,14 +242,25 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const tvContainer = document.getElementById('tv-chart');
     const overlay = document.getElementById('overlay-canvas');
     const ohlcBar = document.getElementById('ohlc-bar');
+    let currentMode = DATA.initialMode || 'focus';
+
+    function renderDefaultHeader() {
+      if (currentMode === 'focus' && DATA.isHistoricalFocus && DATA.focusHeaderHtml) {
+        ohlcBar.innerHTML = DATA.focusHeaderHtml;
+      } else {
+        ohlcBar.textContent = DATA.defaultOhlc;
+      }
+    }
+    renderDefaultHeader();
 
     if (!window.LightweightCharts) {
       tvContainer.innerHTML = '<div class="fallback-msg">圖表套件載入失敗，請檢查網路連線後重新整理頁面。</div>';
       return;
     }
 
+    const initW = Math.max(280, wrap.clientWidth || (window.innerWidth ? window.innerWidth - 24 : 360));
     const chart = LightweightCharts.createChart(tvContainer, {
-      width: wrap.clientWidth,
+      width: initW,
       height: DATA.chartHeight,
       layout: {
         background: { type: 'solid', color: '#ffffff' },
@@ -300,7 +322,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
     candleSeries.setData(DATA.candles);
 
-    // 平滑均線（只留乾淨的一條趨勢均線，不畫雜亂階梯虛線）
     for (const ln of DATA.lines) {
       const s = chart.addLineSeries({
         color: ln.color,
@@ -313,7 +334,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
       s.setData(ln.data);
     }
 
-    // W 底折線
     for (const wl of DATA.wLines) {
       const s = chart.addLineSeries({
         color: wl.color,
@@ -332,7 +352,7 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function syncOverlaySize() {
       const dpr = window.devicePixelRatio || 1;
-      const w = wrap.clientWidth;
+      const w = Math.max(280, wrap.clientWidth || initW);
       const h = DATA.chartHeight;
       overlay.style.width = w + 'px';
       overlay.style.height = h + 'px';
@@ -345,7 +365,7 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const ctx = overlay.getContext('2d');
       if (!ctx) return;
       const dpr = window.devicePixelRatio || 1;
-      const totalW = wrap.clientWidth;
+      const totalW = Math.max(280, wrap.clientWidth || initW);
       const totalH = DATA.chartHeight;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, totalW, totalH);
@@ -368,7 +388,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ? Math.max(1.5, Math.abs(c1Ref - c0) * 0.45)
         : 3.5;
 
-      // 1. 繪製「實線箱型整理框」
       if (DATA.boxes && DATA.boxes.length > 0) {
         for (const b of DATA.boxes) {
           const x1 = ts.logicalToCoordinate(b.i1);
@@ -388,7 +407,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const bw = Math.max(2, xRight - xLeft);
           const bh = Math.max(3, yBot - yTop);
 
-          // 清爽淡靛藍半透明填充 + 實線方框（零虛線！）
           ctx.fillStyle = b.primary ? 'rgba(79, 70, 229, 0.10)' : 'rgba(79, 70, 229, 0.06)';
           ctx.fillRect(xLeft, yTop, bw, bh);
 
@@ -397,7 +415,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.setLineDash([]);
           ctx.strokeRect(xLeft, yTop, bw, bh);
 
-          // 方框左上角小巧「箱頂價」標籤（遠離右側突破 K 棒，絕不重疊）
           const visLeft = Math.max(4, xLeft);
           const visRight = Math.min(plotW - 4, xRight);
           if (b.label && (visRight - visLeft >= 58)) {
@@ -420,7 +437,6 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // 2. W 底局部頸線線段（僅畫在 L1 ~ 突破日之間，不橫跨全圖）
       if (DATA.neckSegments && DATA.neckSegments.length > 0) {
         for (const seg of DATA.neckSegments) {
           const sx1 = ts.logicalToCoordinate(seg.i1);
@@ -473,12 +489,12 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     chart.subscribeCrosshairMove((param) => {
       scheduleDraw();
       if (!param || !param.time || !param.seriesData) {
-        ohlcBar.textContent = DATA.defaultOhlc;
+        renderDefaultHeader();
         return;
       }
       const bar = param.seriesData.get(candleSeries);
       if (!bar) {
-        ohlcBar.textContent = DATA.defaultOhlc;
+        renderDefaultHeader();
         return;
       }
       const vol = param.seriesData.get(volSeries);
@@ -488,6 +504,7 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     function applyRange(mode) {
+      currentMode = mode;
       const n = DATA.totalBars;
       if (mode === 'focus') {
         chart.timeScale().setVisibleLogicalRange(DATA.focusRange);
@@ -500,19 +517,23 @@ _KLINE_HTML_TEMPLATE = r"""<!DOCTYPE html>
           to: n + 3,
         });
       }
+      renderDefaultHeader();
       scheduleDraw();
     }
 
-    applyRange('focus');
-
     const btns = document.querySelectorAll('.zbtn');
     btns.forEach((btn) => {
+      if (btn.getAttribute('data-mode') === currentMode) {
+        btn.classList.add('active');
+      }
       btn.addEventListener('click', () => {
         btns.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         applyRange(btn.getAttribute('data-mode'));
       });
     });
+
+    applyRange(currentMode);
 
     if (window.ResizeObserver) {
       new ResizeObserver(() => {
@@ -554,6 +575,7 @@ def build_kline_html(
     trend_ma_label: str = "MA60",
     exit_lookback_label: int = 10,
     chart_height: int = 380,
+    initial_zoom_mode: str = "focus",
 ) -> str:
     """建構清爽無虛線、以「實線矩形方框」框出箱型整理區的 TradingView Lightweight Charts HTML。"""
     if df_full is None or df_full.empty:
@@ -586,13 +608,12 @@ def build_kline_html(
         )
 
     lines_payload: List[Dict[str, Any]] = []
-    legend_parts: List[str] = []
+    legend_parts: List[str] = ['<span class="lg-item">🕯️ 紅K漲/綠K跌</span>']
     boxes_payload: List[Dict[str, Any]] = []
     neck_segments: List[Dict[str, Any]] = []
     w_overlay_lines: List[Dict[str, Any]] = []
     markers: List[Dict[str, Any]] = []
 
-    # 1. 只保留一條平滑乾淨的趨勢均線（不再畫紫色與綠色階梯虛線！）
     if strategy_type == "trend":
         legend_parts.append('<span class="lg-item"><span class="lg-box"></span>箱型整理區</span>')
         if trend_ind_full is not None and not trend_ind_full.empty and "ma_trend" in trend_ind_full.columns:
@@ -620,7 +641,6 @@ def build_kline_html(
                 '<span class="lg-item"><span class="lg-dot" style="background:#f59e0b;"></span>MA20</span>'
             )
 
-    # 2. 收集「實線箱型整理框」座標（框住突破前 N 日整理區間 [lookback_start .. breakout_prev]）
     def _add_trend_box(sig: TrendSignal, is_primary: bool) -> None:
         bh = _clean_float(sig.breakout_level)
         bl = _clean_float(sig.box_low)
@@ -628,7 +648,6 @@ def build_kline_html(
             return
         i1 = date_to_idx.get(sig.lookback_start_date, max(0, sig.lookback_start_idx))
         i2_sig = date_to_idx.get(sig.signal_date, min(n - 1, sig.signal_idx))
-        # 若為已突破訊號，箱型框涵蓋整理區至突破當日（讓使用者一眼看到突破 K 棒衝出方框上緣！）
         i2 = max(i1 + 1, i2_sig)
         boxes_payload.append(
             {
@@ -647,7 +666,6 @@ def build_kline_html(
         )
         if active_trend_sig is not None:
             _add_trend_box(active_trend_sig, is_primary=True)
-            # 若是盤後掃描預覽（尚未有實際進出場買賣箭頭），在突破日標示小圓點
             if focus_trade is None and active_trend_sig.signal_date in date_to_idx:
                 is_trig = active_trend_sig.status == "triggered"
                 if is_trig:
@@ -666,7 +684,6 @@ def build_kline_html(
                 if tr.trend_signal is not None:
                     _add_trend_box(tr.trend_signal, is_primary=False)
 
-    # 3. W 底折線與局部實線頸線（不橫跨全圖）
     active_w_list: List[WBottomPattern] = []
     if highlight_w is not None:
         active_w_list = [highlight_w]
@@ -753,7 +770,6 @@ def build_kline_html(
                 }
             )
 
-    # 4. 買進與出場小箭頭標記
     visible_trades: List[TradeRecord] = []
     if focus_trade is not None:
         visible_trades = [focus_trade]
@@ -765,7 +781,7 @@ def build_kline_html(
             '<span class="lg-item"><span class="lg-dot" style="background:#f97316;"></span>買進</span>'
         )
         legend_parts.append(
-            '<span class="lg-item"><span class="lg-dot" style="background:#10b981;"></span>出場</span>'
+            '<span class="lg-item"><span class="lg-dot" style="background:#059669;"></span>獲利出 / <span class="lg-dot" style="background:#dc2626;"></span>停損出</span>'
         )
 
     for tr in visible_trades:
@@ -781,7 +797,7 @@ def build_kline_html(
                 }
             )
         if tr.exit_date in date_to_idx:
-            exit_color = "#10b981" if tr.net_return_pct > 0 else "#dc2626"
+            exit_color = "#059669" if tr.net_return_pct > 0 else "#dc2626"
             exit_txt = (
                 f"{'抱' if tr.is_open else '出'} {tr.net_return_pct:+.1f}%"
                 if focus_trade is not None
@@ -805,15 +821,26 @@ def build_kline_html(
         r_from = max(0, int(initial_range_idx[0]))
         r_to = min(n - 1, int(initial_range_idx[1]))
     else:
-        r_from = max(0, n - 75)
+        r_from = max(0, n - 125)
         r_to = n - 1
     focus_range = {"from": r_from - 2, "to": r_to + 4}
 
     last_bar = candles[-1]
     default_ohlc_text = (
-        f"{_short_date(last_bar['time'])}  "
+        f"最新 {_short_date(last_bar['time'])}  "
         f"開 {last_bar['open']:g}  高 {last_bar['high']:g}  低 {last_bar['low']:g}  收 {last_bar['close']:g}"
     )
+
+    is_hist_focus = (r_to < len(candles) - 3) and len(candles) > 0
+    focus_header_html = ""
+    if is_hist_focus:
+        f_start_bar = candles[min(max(0, r_from), len(candles) - 1)]
+        f_end_bar = candles[min(max(0, r_to), len(candles) - 1)]
+        focus_header_html = (
+            f'<span class="hist-tag">📍歷史交易特寫 {_short_date(f_start_bar["time"])}~{_short_date(f_end_bar["time"])} '
+            f"(區間末收 {f_end_bar['close']:g})</span>"
+            f"最新 {_short_date(last_bar['time'])} 收 {last_bar['close']:g}"
+        )
 
     payload = {
         "candles": candles,
@@ -824,6 +851,9 @@ def build_kline_html(
         "neckSegments": neck_segments,
         "markers": clean_markers,
         "focusRange": focus_range,
+        "initialMode": initial_zoom_mode,
+        "isHistoricalFocus": is_hist_focus,
+        "focusHeaderHtml": focus_header_html,
         "totalBars": n,
         "chartHeight": chart_height,
         "defaultOhlc": default_ohlc_text,
@@ -832,7 +862,6 @@ def build_kline_html(
     return (
         _KLINE_HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
         .replace("__HEIGHT__", str(chart_height))
-        .replace("__DEFAULT_OHLC__", html.escape(default_ohlc_text))
         .replace("__LEGEND_HTML__", "".join(legend_parts))
         .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
         .replace("__CDN1__", _LWC_PRIMARY_CDN)
@@ -840,7 +869,7 @@ def build_kline_html(
     )
 
 
-_EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
+_EQUITY_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8" />
@@ -864,16 +893,49 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
     border-bottom: 1px solid #f1f5f9;
     background: #f8fafc;
   }
+  .hdr-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
   .hdr-title {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     color: #0f172a;
+  }
+  .mode-btns {
+    display: flex;
+    gap: 4px;
+  }
+  .mbtn {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    cursor: pointer;
+  }
+  .mbtn.active {
+    background: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
   }
   .lg-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
     margin-top: 3px;
+  }
+  .lg-left {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
   }
   .lg-item {
     display: inline-flex;
@@ -888,9 +950,31 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
     border-radius: 99px;
     display: inline-block;
   }
-  #eq-wrap {
+  .val-readout {
+    font-size: 10.5px;
+    color: #334155;
+    font-variant-numeric: tabular-nums;
+  }
+  #eq-main {
     width: 100%;
-    height: __HEIGHT__px;
+    height: __MAIN_H__px;
+    touch-action: pan-y;
+  }
+  .dd-divider {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 10px;
+    background: #f8fafc;
+    border-top: 1px solid #e2e8f0;
+    border-bottom: 1px solid #f1f5f9;
+    font-size: 10px;
+    font-weight: 600;
+    color: #64748b;
+  }
+  #eq-dd {
+    width: 100%;
+    height: __DD_H__px;
     touch-action: pan-y;
   }
 </style>
@@ -898,14 +982,29 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
 <div class="card">
   <div class="hdr">
-    <div class="hdr-title">__TITLE__</div>
+    <div class="hdr-top">
+      <div class="hdr-title">__TITLE__</div>
+      <div class="mode-btns">
+        <button class="mbtn active" data-scale="pct">報酬(%)</button>
+        <button class="mbtn" data-scale="log">對數淨值</button>
+        <button class="mbtn" data-scale="strat">僅看策略</button>
+      </div>
+    </div>
     <div class="lg-row">
-      <span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>策略淨值</span>
-      __BM_LEGEND__
-      <span class="lg-item"><span class="lg-dot" style="background:#ef4444;"></span>回撤(%)</span>
+      <div class="lg-left">
+        <span class="lg-item"><span class="lg-dot" style="background:#2563eb;"></span>策略淨值</span>
+        __BM_LEGEND__
+        <span class="lg-item"><span class="lg-dot" style="background:#dc2626;"></span>策略回撤(%)</span>
+      </div>
+      <div class="val-readout" id="eq-readout">__DEFAULT_READOUT__</div>
     </div>
   </div>
-  <div id="eq-wrap"></div>
+  <div id="eq-main"></div>
+  <div class="dd-divider">
+    <span>📉 獨立回撤副圖（0% ~ 最大回撤，獨立百分比座標軸）</span>
+    <span id="dd-readout">__DEFAULT_DD_READOUT__</span>
+  </div>
+  <div id="eq-dd"></div>
 </div>
 <script>
 (function() {
@@ -919,15 +1018,23 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
     document.head.appendChild(s);
   }
   function init() {
-    const container = document.getElementById('eq-wrap');
+    const mainEl = document.getElementById('eq-main');
+    const ddEl = document.getElementById('eq-dd');
+    const eqReadout = document.getElementById('eq-readout');
+    const ddReadout = document.getElementById('dd-readout');
     if (!window.LightweightCharts) return;
-    const chart = LightweightCharts.createChart(container, {
-      width: container.clientWidth,
-      height: DATA.chartHeight,
+
+    const initW = Math.max(280, mainEl.clientWidth || (window.innerWidth ? window.innerWidth - 28 : 360));
+    let hadZeroWidth = (mainEl.clientWidth === 0);
+
+    // 1. 上方主圖：策略報酬/淨值 vs 基準（絕不留 30% 底部空白外推負數百萬！）
+    const mainChart = LightweightCharts.createChart(mainEl, {
+      width: initW,
+      height: DATA.mainHeight,
       layout: {
         background: { type: 'solid', color: '#ffffff' },
         textColor: '#334155',
-        fontSize: 11,
+        fontSize: 10.5,
       },
       grid: {
         vertLines: { color: '#f8fafc' },
@@ -935,66 +1042,184 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
       },
       rightPriceScale: {
         borderColor: '#e2e8f0',
-        scaleMargins: { top: 0.08, bottom: 0.30 },
+        minimumWidth: 66,
+        scaleMargins: { top: 0.10, bottom: 0.10 },
+      },
+      timeScale: {
+        borderColor: '#e2e8f0',
+        visible: false,
+      },
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { mouseWheel: true, pinch: true },
+    });
+
+    // 2. 下方獨立回撤副圖：專屬 0% ~ -MDD% 百分比座標軸，徹底消滅 -2,000,000% 錯位刻度！
+    const ddChart = LightweightCharts.createChart(ddEl, {
+      width: initW,
+      height: DATA.ddHeight,
+      layout: {
+        background: { type: 'solid', color: '#ffffff' },
+        textColor: '#64748b',
+        fontSize: 10,
+      },
+      grid: {
+        vertLines: { color: '#f8fafc' },
+        horzLines: { color: '#f1f5f9' },
+      },
+      rightPriceScale: {
+        borderColor: '#e2e8f0',
+        minimumWidth: 66,
+        scaleMargins: { top: 0.08, bottom: 0.12 },
       },
       timeScale: {
         borderColor: '#e2e8f0',
         timeVisible: false,
       },
-      handleScroll: {
-        mouseWheel: true,
-        pressedMouseMove: true,
-        horzTouchDrag: true,
-        vertTouchDrag: false,
-      },
-      handleScale: {
-        mouseWheel: true,
-        pinch: true,
-      },
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { mouseWheel: true, pinch: true },
     });
 
-    const ddSeries = chart.addAreaSeries({
-      priceScaleId: 'dd',
-      lineColor: 'rgba(239, 68, 68, 0.75)',
-      topColor: 'rgba(239, 68, 68, 0.02)',
-      bottomColor: 'rgba(239, 68, 68, 0.22)',
-      lineWidth: 1.2,
-      lastValueVisible: false,
-      priceLineVisible: false,
-    });
-    chart.priceScale('dd').applyOptions({
-      scaleMargins: { top: 0.74, bottom: 0.0 },
-    });
-    ddSeries.setData(DATA.dd);
+    const pctFormatter = (v) => (v >= 0 ? '+' : '') + Number(v).toFixed(0) + '%';
+    const twdFormatter = (v) => (Number(v) / 10000).toFixed(Number(v) >= 10000000 ? 0 : 1) + '萬';
+    const ddFormatter = (v) => Number(v).toFixed(1) + '%';
 
-    if (DATA.bm && DATA.bm.length > 0) {
-      const bmSeries = chart.addLineSeries({
+    let bmSeries = null;
+    if (DATA.bmPct && DATA.bmPct.length > 0) {
+      bmSeries = mainChart.addLineSeries({
         color: '#94a3b8',
-        lineWidth: 1.4,
+        lineWidth: 1.5,
         lineStyle: 0,
-        lastValueVisible: false,
+        lastValueVisible: true,
         priceLineVisible: false,
+        priceFormat: { type: 'custom', minMove: 0.1, formatter: pctFormatter },
       });
-      bmSeries.setData(DATA.bm);
+      bmSeries.setData(DATA.bmPct);
     }
 
-    const eqSeries = chart.addLineSeries({
+    const eqSeries = mainChart.addLineSeries({
       color: '#2563eb',
       lineWidth: 2.2,
       lastValueVisible: true,
       priceLineVisible: false,
+      priceFormat: { type: 'custom', minMove: 0.1, formatter: pctFormatter },
     });
-    eqSeries.setData(DATA.eq);
+    eqSeries.setData(DATA.eqPct);
     if (DATA.markers && DATA.markers.length > 0) {
       eqSeries.setMarkers(DATA.markers);
     }
-    chart.timeScale().fitContent();
+
+    const ddSeries = ddChart.addBaselineSeries({
+      baseValue: { type: 'price', price: 0 },
+      topLineColor: 'rgba(148, 163, 184, 0.4)',
+      topFillColor1: 'rgba(148, 163, 184, 0.0)',
+      topFillColor2: 'rgba(148, 163, 184, 0.0)',
+      bottomLineColor: 'rgba(220, 38, 38, 0.85)',
+      bottomFillColor1: 'rgba(220, 38, 38, 0.06)',
+      bottomFillColor2: 'rgba(220, 38, 38, 0.26)',
+      lineWidth: 1.3,
+      lastValueVisible: true,
+      priceLineVisible: false,
+      priceFormat: { type: 'custom', minMove: 0.1, formatter: ddFormatter },
+      autoscaleInfoProvider: (orig) => {
+        const res = orig();
+        if (res && res.priceRange) {
+          res.priceRange.maxValue = 0.0;
+          if (res.priceRange.minValue > -2.0) {
+            res.priceRange.minValue = -2.0;
+          }
+        }
+        return res;
+      },
+    });
+    ddSeries.setData(DATA.dd);
+
+    // 雙圖時間軸 1:1 雙向同步
+    let syncing = false;
+    mainChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (syncing || !range) return;
+      syncing = true;
+      ddChart.timeScale().setVisibleLogicalRange(range);
+      syncing = false;
+    });
+    ddChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (syncing || !range) return;
+      syncing = true;
+      mainChart.timeScale().setVisibleLogicalRange(range);
+      syncing = false;
+    });
+
+    function applyScaleMode(mode) {
+      if (mode === 'log') {
+        eqSeries.applyOptions({ priceFormat: { type: 'custom', minMove: 100, formatter: twdFormatter } });
+        eqSeries.setData(DATA.eqRaw);
+        if (bmSeries) {
+          bmSeries.applyOptions({ visible: true, priceFormat: { type: 'custom', minMove: 100, formatter: twdFormatter } });
+          bmSeries.setData(DATA.bmRaw);
+        }
+        mainChart.priceScale('right').applyOptions({ mode: 1, autoScale: true });
+      } else if (mode === 'strat') {
+        eqSeries.applyOptions({ priceFormat: { type: 'custom', minMove: 0.1, formatter: pctFormatter } });
+        eqSeries.setData(DATA.eqPct);
+        if (bmSeries) {
+          bmSeries.applyOptions({ visible: false });
+        }
+        mainChart.priceScale('right').applyOptions({ mode: 0, autoScale: true });
+      } else {
+        eqSeries.applyOptions({ priceFormat: { type: 'custom', minMove: 0.1, formatter: pctFormatter } });
+        eqSeries.setData(DATA.eqPct);
+        if (bmSeries) {
+          bmSeries.applyOptions({ visible: true, priceFormat: { type: 'custom', minMove: 0.1, formatter: pctFormatter } });
+          bmSeries.setData(DATA.bmPct);
+        }
+        mainChart.priceScale('right').applyOptions({ mode: 0, autoScale: true });
+      }
+      if (DATA.markers && DATA.markers.length > 0) {
+        eqSeries.setMarkers(DATA.markers);
+      }
+      mainChart.timeScale().fitContent();
+      ddChart.timeScale().fitContent();
+    }
+
+    document.querySelectorAll('.mbtn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mbtn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        applyScaleMode(btn.getAttribute('data-scale'));
+      });
+    });
+
+    mainChart.subscribeCrosshairMove((param) => {
+      if (!param || !param.time) {
+        eqReadout.textContent = DATA.defaultReadout;
+        return;
+      }
+      const d = String(param.time);
+      const idx = DATA.dateIndex[d];
+      if (idx === undefined) return;
+      const ep = DATA.eqPct[idx] ? DATA.eqPct[idx].value : 0;
+      const bp = (DATA.bmPct && DATA.bmPct[idx]) ? DATA.bmPct[idx].value : null;
+      const dd = DATA.dd[idx] ? DATA.dd[idx].value : 0;
+      const bmPart = bp !== null ? ` ｜ 基準 ${bp >= 0 ? '+' : ''}${bp.toFixed(1)}%` : '';
+      eqReadout.textContent = `${d.slice(2).replace(/-/g, '/')} 策略 ${ep >= 0 ? '+' : ''}${ep.toFixed(1)}%${bmPart}`;
+      ddReadout.textContent = `當日回撤 ${dd.toFixed(1)}%`;
+    });
+
+    mainChart.timeScale().fitContent();
+    ddChart.timeScale().fitContent();
 
     if (window.ResizeObserver) {
       new ResizeObserver(() => {
-        const w = container.clientWidth;
-        if (w > 0) chart.applyOptions({ width: w });
-      }).observe(container);
+        const w = mainEl.clientWidth;
+        if (w > 0) {
+          mainChart.applyOptions({ width: w });
+          ddChart.applyOptions({ width: w });
+          if (hadZeroWidth) {
+            hadZeroWidth = false;
+            mainChart.timeScale().fitContent();
+            ddChart.timeScale().fitContent();
+          }
+        }
+      }).observe(mainEl);
     }
   }
   if (window.LightweightCharts) {
@@ -1018,32 +1243,45 @@ def build_equity_html(
     benchmark_label: str = "買進持有",
     oos_split_date: Optional[str] = None,
 ) -> str:
-    """建構手機友善 TradingView Lightweight Charts 資金淨值與回撤圖 HTML。"""
+    """建構上下雙圖分離（淨值／報酬率主圖 + 獨立回撤百分比副圖）的 TradingView Lightweight Charts HTML。"""
     if equity_df is None or equity_df.empty:
         return "<div style='padding:20px;text-align:center;color:#64748b;'>無資金曲線資料</div>"
 
     df = equity_df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
-    eq_data, bm_data, dd_data = [], [], []
+    eq_raw, eq_pct, bm_raw, bm_pct, dd_data = [], [], [], [], []
+    date_index: Dict[str, int] = {}
     has_bm = "benchmark_equity" in df.columns
+
+    base_eq = float(df["equity"].iloc[0]) if float(df["equity"].iloc[0]) > 0 else 1_000_000.0
+    base_bm = (
+        float(df["benchmark_equity"].dropna().iloc[0])
+        if (has_bm and not df["benchmark_equity"].dropna().empty and float(df["benchmark_equity"].dropna().iloc[0]) > 0)
+        else base_eq
+    )
 
     for row in df.itertuples(index=False):
         d = str(row.date)
         ev = _clean_float(row.equity)
         dv = _clean_float(row.drawdown_pct)
-        if ev is not None:
-            eq_data.append({"time": d, "value": ev})
-        if dv is not None:
-            dd_data.append({"time": d, "value": dv})
+        if ev is None:
+            continue
+        idx_cur = len(eq_raw)
+        date_index[d] = idx_cur
+        eq_raw.append({"time": d, "value": ev})
+        eq_pct.append({"time": d, "value": round((ev / base_eq - 1.0) * 100.0, 2)})
+        dd_val = min(0.0, dv) if dv is not None else 0.0
+        dd_data.append({"time": d, "value": dd_val})
         if has_bm:
             bv = _clean_float(row.benchmark_equity)
-            if bv is not None:
-                bm_data.append({"time": d, "value": bv})
+            if bv is not None and bv > 0:
+                bm_raw.append({"time": d, "value": bv})
+                bm_pct.append({"time": d, "value": round((bv / base_bm - 1.0) * 100.0, 2)})
 
     markers = []
     has_oos_marker = False
-    if oos_split_date and len(eq_data) >= 2:
-        has_is_part = any(pt["time"] < oos_split_date for pt in eq_data)
-        oos_pts = [pt["time"] for pt in eq_data if pt["time"] >= oos_split_date]
+    if oos_split_date and len(eq_raw) >= 2:
+        has_is_part = any(pt["time"] < oos_split_date for pt in eq_raw)
+        oos_pts = [pt["time"] for pt in eq_raw if pt["time"] >= oos_split_date]
         if has_is_part and oos_pts:
             has_oos_marker = True
             markers.append(
@@ -1056,27 +1294,47 @@ def build_equity_html(
                 }
             )
 
+    dd_h = max(84, int(round(chart_height * 0.31)))
+    main_h = max(165, int(chart_height) - dd_h)
+
+    final_ep = eq_pct[-1]["value"] if eq_pct else 0.0
+    final_bp = bm_pct[-1]["value"] if bm_pct else None
+    min_dd = min((pt["value"] for pt in dd_data), default=0.0)
+    default_readout = (
+        f"期末策略 {final_ep:+.1f}%"
+        + (f" ｜ 基準 {final_bp:+.1f}%" if final_bp is not None else "")
+    )
+    default_dd_readout = f"最大回撤 {min_dd:.1f}%"
+
     payload = {
-        "eq": eq_data,
-        "bm": bm_data,
+        "eqRaw": eq_raw,
+        "eqPct": eq_pct,
+        "bmRaw": bm_raw,
+        "bmPct": bm_pct,
         "dd": dd_data,
+        "dateIndex": date_index,
         "markers": markers,
-        "chartHeight": chart_height,
+        "mainHeight": main_h,
+        "ddHeight": dd_h,
+        "defaultReadout": default_readout,
     }
     bm_legend = (
         f'<span class="lg-item"><span class="lg-dot" style="background:#94a3b8;"></span>{html.escape(benchmark_label)}</span>'
-        if bm_data
+        if bm_pct
         else ""
     )
-    if has_oos_marker:
+    if has_oos_marker and oos_split_date:
         bm_legend += (
             f'<span class="lg-item"><span class="lg-dot" style="background:#7c3aed;"></span>OOS切分 ({html.escape(oos_split_date)})</span>'
         )
 
     return (
         _EQUITY_HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
-        .replace("__HEIGHT__", str(chart_height))
+        .replace("__MAIN_H__", str(main_h))
+        .replace("__DD_H__", str(dd_h))
         .replace("__BM_LEGEND__", bm_legend)
+        .replace("__DEFAULT_READOUT__", html.escape(default_readout))
+        .replace("__DEFAULT_DD_READOUT__", html.escape(default_dd_readout))
         .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
         .replace("__CDN1__", _LWC_PRIMARY_CDN)
         .replace("__CDN2__", _LWC_FALLBACK_CDN)
@@ -1097,6 +1355,7 @@ def render_kline_chart(
     trend_ma_label: str = "MA60",
     exit_lookback_label: int = 10,
     chart_height: int = 380,
+    initial_zoom_mode: str = "focus",
 ) -> None:
     html_str = build_kline_html(
         df_full=df_full,
@@ -1112,14 +1371,15 @@ def render_kline_chart(
         trend_ma_label=trend_ma_label,
         exit_lookback_label=exit_lookback_label,
         chart_height=chart_height,
+        initial_zoom_mode=initial_zoom_mode,
     )
-    components.html(html_str, height=chart_height + 92, scrolling=False)
+    components.html(html_str, height=chart_height + 94, scrolling=False)
 
 
 def render_equity_chart(
     equity_df: pd.DataFrame,
     title: str = "策略資金曲線與回撤",
-    chart_height: int = 290,
+    chart_height: int = 300,
     benchmark_label: str = "買進持有",
     oos_split_date: Optional[str] = None,
 ) -> None:
@@ -1130,7 +1390,7 @@ def render_equity_chart(
         benchmark_label=benchmark_label,
         oos_split_date=oos_split_date,
     )
-    components.html(html_str, height=chart_height + 64, scrolling=False)
+    components.html(html_str, height=chart_height + 92, scrolling=False)
 
 
 def _fmt_axis_val(v: float) -> str:
@@ -1142,11 +1402,13 @@ def _fmt_axis_val(v: float) -> str:
 def build_parameter_heatmap_html(
     heatmap_res: Dict[str, Any],
     segment: str = "oos",  # "oos" | "is" | "full"
+    min_sample_size: int = MIN_RELIABLE_SAMPLE_SIZE,
 ) -> str:
     """
     建構手機與桌機皆免捲動、零 iframe 裁切的 5x5 二維參數穩健度熱力圖 HTML 卡片：
     - 每格同時顯示「賺賠比 PF」與「區間報酬% · 筆數」。
-    - 目前套用中的參數格以紫色實線外框與「★ 目前」徽章醒目標示。
+    - 凡交易筆數 < min_sample_size (預設 30 筆) 的格子一律強制灰階虛線淡化並標示「⚠️低樣本」，防止極小樣本高 PF 誤導挑參！
+    - 目前套用中的參數格以紫色實線外框與「★目前」徽章醒目標示。
     """
     grid = heatmap_res.get("grid", [])
     if not grid:
@@ -1157,6 +1419,7 @@ def build_parameter_heatmap_html(
     row_vals = heatmap_res.get("row_vals", [])
     col_vals = heatmap_res.get("col_vals", [])
     seg_key = segment if segment in ("oos", "is", "full") else "oos"
+    eff_min_sample = max(1, int(heatmap_res.get("min_reliable_sample", min_sample_size)))
 
     seg_title_map = {
         "oos": f"🔬 樣本外 OOS ({heatmap_res.get('oos_split_date', '2025-01-01')}~)",
@@ -1165,24 +1428,28 @@ def build_parameter_heatmap_html(
     }
     seg_title = html.escape(seg_title_map[seg_key])
 
-    def _cell_colors(pf: float, ret: float, n_tr: int) -> Tuple[str, str, str]:
+    def _cell_style(pf: float, ret: float, n_tr: int) -> Tuple[str, str, str, bool]:
         if n_tr <= 0:
-            return "rgba(148, 163, 184, 0.12)", "#64748b", "rgba(148, 163, 184, 0.25)"
+            return "rgba(148, 163, 184, 0.10)", "#94a3b8", "1px solid rgba(148, 163, 184, 0.24)", True
+        if n_tr < eff_min_sample:
+            # 樣本數不足 (< 30 筆)：強制灰階虛線淡化，即使 PF 20+ 也不塗成深綠誘人色！
+            return "rgba(148, 163, 184, 0.15)", "#64748b", "1px dashed rgba(100, 116, 139, 0.48)", True
         if pf < 1.0 or ret < 0:
-            return "rgba(239, 68, 68, 0.14)", "#b91c1c", "rgba(239, 68, 68, 0.30)"
+            return "rgba(239, 68, 68, 0.14)", "#b91c1c", "1px solid rgba(239, 68, 68, 0.30)", False
         if pf < 1.3:
-            return "rgba(245, 158, 11, 0.16)", "#92400e", "rgba(245, 158, 11, 0.34)"
+            return "rgba(245, 158, 11, 0.16)", "#92400e", "1px solid rgba(245, 158, 11, 0.34)", False
         if pf < 2.0:
-            return "rgba(16, 185, 129, 0.15)", "#065f46", "rgba(16, 185, 129, 0.34)"
+            return "rgba(16, 185, 129, 0.15)", "#065f46", "1px solid rgba(16, 185, 129, 0.34)", False
         if pf < 3.0:
-            return "rgba(16, 185, 129, 0.25)", "#064e3b", "rgba(16, 185, 129, 0.45)"
-        return "rgba(5, 150, 105, 0.34)", "#022c22", "rgba(5, 150, 105, 0.55)"
+            return "rgba(16, 185, 129, 0.25)", "#064e3b", "1px solid rgba(16, 185, 129, 0.45)", False
+        return "rgba(5, 150, 105, 0.34)", "#022c22", "1px solid rgba(5, 150, 105, 0.55)", False
 
     th_cols = "".join(
         f'<th style="padding:5px 3px;font-size:0.73rem;color:#334155;text-align:center;font-weight:700;">{_fmt_axis_val(float(cv))}</th>'
         for cv in col_vals
     )
 
+    low_sample_in_view = 0
     body_rows = []
     for r_idx, row_cells in enumerate(grid):
         rv_str = _fmt_axis_val(float(row_vals[r_idx])) if r_idx < len(row_vals) else str(r_idx)
@@ -1196,23 +1463,32 @@ def build_parameter_heatmap_html(
             ret = float(m.get("total_return_pct", 0.0))
             is_act = bool(cell.get("is_active", False))
 
-            bg, fg, bdr = _cell_colors(pf, ret, n_tr)
-            border_css = "2.2px solid #4f46e5" if is_act else f"1px solid {bdr}"
+            bg, fg, bdr_rule, is_low_s = _cell_style(pf, ret, n_tr)
+            if 0 < n_tr < eff_min_sample:
+                low_sample_in_view += 1
+
+            border_css = "2.2px solid #4f46e5" if is_act else bdr_rule
             shadow_css = "0 0 0 2px rgba(79,70,229,0.18)" if is_act else "none"
+            opacity_css = "0.78" if (is_low_s and not is_act) else "1.0"
             star_badge = (
                 '<span style="font-size:0.62rem;background:#4f46e5;color:#fff;border-radius:4px;padding:0 4px;margin-left:2px;vertical-align:middle;">★目前</span>'
                 if is_act
                 else ""
             )
             pf_txt = f"PF {min(pf, 99.9):.2f}" if n_tr > 0 else "無交易"
-            sub_txt = f"{ret:+.0f}% · {n_tr}筆" if n_tr > 0 else "0筆"
+            if n_tr <= 0:
+                sub_txt = "0筆"
+            elif n_tr < eff_min_sample:
+                sub_txt = f"{ret:+.0f}% · {n_tr}筆(低樣本)"
+            else:
+                sub_txt = f"{ret:+.0f}% · {n_tr}筆"
 
             tds.append(
                 f'<td style="padding:3px;">'
-                f'<div style="background:{bg};color:{fg};border:{border_css};box-shadow:{shadow_css};'
+                f'<div style="background:{bg};color:{fg};border:{border_css};box-shadow:{shadow_css};opacity:{opacity_css};'
                 f'border-radius:7px;padding:5px 3px;text-align:center;line-height:1.25;">'
                 f'<div style="font-size:0.78rem;font-weight:800;white-space:nowrap;">{pf_txt}{star_badge}</div>'
-                f'<div style="font-size:0.66rem;opacity:0.86;white-space:nowrap;">{sub_txt}</div>'
+                f'<div style="font-size:0.65rem;opacity:0.90;white-space:nowrap;">{sub_txt}</div>'
                 f"</div></td>"
             )
         body_rows.append(f"<tr>{''.join(tds)}</tr>")
@@ -1224,33 +1500,39 @@ def build_parameter_heatmap_html(
     gr_p = diag.get("grid_pass", 0)
     gr_t = diag.get("grid_total", 25)
 
+    low_s_note = (
+        f"（註：網格中有 <b>{low_sample_in_view} 格</b>筆數 &lt; {eff_min_sample} 筆已自動灰階淡化，切勿因小樣本極端高 PF 而追逐角落參數。）"
+        if low_sample_in_view > 0
+        else ""
+    )
+
     if status == "plateau":
         diag_bg, diag_bdr, diag_txt = (
             "rgba(16, 185, 129, 0.10)",
             "#10b981",
-            f"🟢 <b>穩健參數高原</b>：目前參數與緊鄰九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），並非單點挑出來的過擬合孤峰。",
+            f"🟢 <b>穩健參數高原</b>：目前參數與緊鄰九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），並非單點挑出來的過擬合孤峰。{low_s_note}",
         )
     elif status == "moderate":
         diag_bg, diag_bdr, diag_txt = (
             "rgba(245, 158, 11, 0.10)",
             "#f59e0b",
-            f"🟡 <b>中度參數敏感區</b>：周邊九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），部分鄰近方向有衰退，調整時請留意紅黃格邊界。",
+            f"🟡 <b>中度參數敏感區</b>：周邊九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），部分鄰近方向有衰退，調整時請留意紅黃格邊界。{low_s_note}",
         )
     else:
         diag_bg, diag_bdr, diag_txt = (
             "rgba(239, 68, 68, 0.10)",
             "#ef4444",
-            f"🔴 <b>孤峰過擬合警告</b>：周邊九宮格僅 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），鄰近參數一旦微調即明顯轉弱，實盤不宜重倉依賴此組參數！",
+            f"🔴 <b>孤峰過擬合警告</b>：周邊九宮格僅 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），鄰近參數一旦微調即明顯轉弱，實盤不宜重倉依賴此組參數！{low_s_note}",
         )
 
     return (
         f'<div style="border:1px solid rgba(128,128,128,0.2);border-radius:11px;padding:9px 10px;margin:6px 0;background:rgba(128,128,128,0.03);">'
         f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;margin-bottom:4px;">'
         f'<div style="font-size:0.83rem;font-weight:700;">🗺️ 鄰近參數穩健度熱力圖 — {seg_title}</div>'
-        f'<div style="font-size:0.70rem;opacity:0.75;">列：{row_label} ｜ 欄：{col_label}</div>'
+        f'<div style="font-size:0.70rem;opacity:0.78;">列：{row_label} ｜ 欄：{col_label} ｜ ⬜ 灰虛線 = &lt;{eff_min_sample}筆低樣本</div>'
         f"</div>"
         f'<div style="overflow-x:auto;">'
-        f'<table style="width:100%;border-collapse:collapse;table-layout:fixed;min-width:340px;">'
+        f'<table style="width:100%;border-collapse:collapse;table-layout:fixed;min-width:350px;">'
         f'<thead><tr><th style="width:54px;padding:4px;font-size:0.68rem;color:#64748b;text-align:right;">列\\欄</th>{th_cols}</tr></thead>'
         f"<tbody>{''.join(body_rows)}</tbody>"
         f"</table></div>"

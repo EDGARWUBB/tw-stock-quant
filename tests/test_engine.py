@@ -21,7 +21,13 @@ from backtester import (
     simulate_stock_trades,
 )
 from charts import build_equity_html, build_kline_html, build_parameter_heatmap_html
-from data_loader import batch_load_stock_data, load_stock_data
+from data_loader import (
+    _is_cached_min_sufficient,
+    _save_df_to_sqlite,
+    batch_load_stock_data,
+    load_market_regime,
+    load_stock_data,
+)
 from line_bot_notify import (
     BOX_REENTRY_STOP_PCT,
     LINE_MAX_TEXT_LEN,
@@ -37,7 +43,12 @@ from patterns.trend_breakout import (
 )
 from patterns.w_bottom import WBottomConfig, detect_w_bottoms
 from scanner import scan_daily_signals
-from stock_universe import get_liquid_market_tickers, get_stock_name, get_stock_sector
+from stock_universe import (
+    get_liquid_market_funnel,
+    get_liquid_market_tickers,
+    get_stock_name,
+    get_stock_sector,
+)
 
 
 def _make_synthetic_w_bottom_df(base_shares: float = 1_500_000.0) -> pd.DataFrame:
@@ -703,6 +714,125 @@ def test_p2_atr_box_rs_vol_contraction_and_heatmap():
     assert "鄰近參數穩健度熱力圖" in hm_html and "★目前" in hm_html
 
 
+def test_qa_consistency_dual_axis_and_low_sample_regressions():
+    """
+    針對實測 QA 回報之五大關鍵回歸測試：
+    1. 元旦休市快取命中 (`2018-01-02` vs `2018-01-01`) 與短區間掃描禁止覆寫長區間歷史快取（確保重載數字 100% 恆定）。
+    2. 雙圖分離資金與獨立回撤百分比副圖（消滅共用右軸外推 `-2,000,000%` 錯位刻度）。
+    3. K 線圖聚焦歷史交易時表頭自動標示「📍歷史交易特寫」區間，與最新收盤價明確區分。
+    4. 熱力圖樣本數 < 30 筆之網格強制灰階虛線淡化（即使 PF 20.57 亦不顯示深綠誘人色）。
+    5. 全市場三階段母體漏斗 (`get_liquid_market_funnel`) 一致性驗證。
+    """
+    import sqlite3
+
+    # 1. 快取起點容錯與防短區間截斷保護
+    assert _is_cached_min_sufficient("2018-01-02", "2018-01-01") is True
+    assert _is_cached_min_sufficient("2018-01-05", "2018-01-01") is True
+    assert _is_cached_min_sufficient("2025-01-02", "2018-01-01") is False
+
+    mem_conn = sqlite3.connect(":memory:")
+    mem_conn.execute(
+        "CREATE TABLE daily_ohlcv (code TEXT, source TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, PRIMARY KEY (code, source, date))"
+    )
+    mem_conn.execute(
+        "CREATE TABLE cache_meta (code TEXT, source TEXT, resolved_symbol TEXT, last_updated TEXT, min_date TEXT, max_date TEXT, PRIMARY KEY (code, source))"
+    )
+    long_df = pd.DataFrame(
+        {
+            "date": ["2018-01-02", "2022-06-01", "2026-12-24"],
+            "open": [186.0, 500.0, 2100.0],
+            "high": [188.0, 505.0, 2140.0],
+            "low": [185.0, 495.0, 2095.0],
+            "close": [187.0, 502.0, 2120.0],
+            "volume": [20_000_000.0, 25_000_000.0, 15_000_000.0],
+        }
+    )
+    short_scan_df = pd.DataFrame(
+        {
+            "date": ["2025-12-31", "2026-12-24"],
+            "open": [1500.0, 2100.0],
+            "high": [1520.0, 2140.0],
+            "low": [1490.0, 2095.0],
+            "close": [1510.0, 2120.0],
+            "volume": [18_000_000.0, 15_000_000.0],
+        }
+    )
+    _save_df_to_sqlite(mem_conn, "2330", "yfinance", "2330.TW", "2026-12-26-eod", long_df)
+    _save_df_to_sqlite(mem_conn, "2330", "yfinance", "2330.TW", "2026-12-26-eod", short_scan_df)
+    cnt_after = mem_conn.execute("SELECT COUNT(*) FROM daily_ohlcv WHERE code='2330'").fetchone()[0]
+    min_after = mem_conn.execute("SELECT min_date FROM cache_meta WHERE code='2330'").fetchone()[0]
+    assert cnt_after == 3 and min_after == "2018-01-02", "短區間盤後掃描絕不可刪除 2018 長歷史快取！"
+    mem_conn.close()
+
+    # 驗證真實 2330 經歷盤後短區間 batch_load 後再讀長區間，回測指標 100% 恆定不漂移
+    m_bull, m_lat = load_market_regime("2018-01-01", "2026-12-26", 60)
+    tc_frozen = TrendBreakoutConfig(
+        entry_lookback=40,
+        exit_lookback=20,
+        box_height_mode="atr",
+        max_box_atr=6.5,
+        use_vol_contraction=True,
+        use_rs_filter=True,
+    )
+    bc_frozen = BacktestConfig(strategy_type="trend")
+    df_a = load_stock_data("2330", start_date="2018-01-01", end_date="2026-12-26")
+    res_a = simulate_stock_trades(
+        "2330", df_a, WBottomConfig(), bc_frozen, trend_config=tc_frozen, market_bull_map=m_bull, market_ret60_map=m_lat["ret60_map"]
+    )
+    _ = batch_load_stock_data(["2330"], start_date="2025-12-01", end_date="2026-12-26")
+    df_b = load_stock_data("2330", start_date="2018-01-01", end_date="2026-12-26")
+    res_b = simulate_stock_trades(
+        "2330", df_b, WBottomConfig(), bc_frozen, trend_config=tc_frozen, market_bull_map=m_bull, market_ret60_map=m_lat["ret60_map"]
+    )
+    assert res_a["metrics"] == res_b["metrics"], "跨掃描後重載回測指標必須 100% 完全一致！"
+    assert res_a["split_metrics"]["oos"] == res_b["split_metrics"]["oos"]
+
+    # 2. 雙圖分離資金與獨立回撤副圖檢驗
+    eq_html = build_equity_html(res_a["equity_df"], benchmark_label="2330 買進持有", oos_split_date="2025-01-01")
+    assert 'id="eq-main"' in eq_html and 'id="eq-dd"' in eq_html
+    assert "獨立回撤副圖" in eq_html and "對數淨值" in eq_html and "僅看策略" in eq_html
+
+    # 3. K 線圖聚焦舊交易區間時自動輸出歷史特寫提示
+    if len(df_a) > 100:
+        k_hist_html = build_kline_html(
+            df_full=df_a,
+            title="2330 台積電",
+            strategy_type="trend",
+            initial_range_idx=(10, 50),
+            initial_zoom_mode="focus",
+        )
+        assert "📍歷史交易特寫" in k_hist_html and '"isHistoricalFocus": true' in k_hist_html
+
+    # 4. 熱力圖 < 30 筆低樣本強制灰階虛線淡化（模擬 PF 20.57 但僅 23 筆）
+    fake_hm = {
+        "row_label": "箱型天數",
+        "col_label": "出場天數",
+        "row_vals": [40.0],
+        "col_vals": [20.0, 30.0],
+        "oos_split_date": "2025-01-01",
+        "min_reliable_sample": 30,
+        "grid": [
+            [
+                {
+                    "is_active": True,
+                    "oos": {"total_trades": 37, "profit_factor": 5.40, "total_return_pct": 115.0},
+                },
+                {
+                    "is_active": False,
+                    "oos": {"total_trades": 23, "profit_factor": 20.57, "total_return_pct": 88.0},
+                },
+            ]
+        ],
+        "diagnosis": {"status": "plateau", "neighbor_pass": 2, "neighbor_total": 2, "grid_pass": 2, "grid_total": 2},
+    }
+    hm_low_html = build_parameter_heatmap_html(fake_hm, segment="oos")
+    assert "23筆(低樣本)" in hm_low_html and "dashed" in hm_low_html
+
+    # 5. 全市場三階段漏斗一致性
+    sel_250, tot_u, tot_q = get_liquid_market_funnel(min_lots=1000.0, min_turnover_m=50.0, max_stocks=250)
+    assert tot_u >= tot_q >= len(sel_250) == 250
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
@@ -714,6 +844,8 @@ if __name__ == "__main__":
     print("[PASS] P1 簡化出場、ATR吊燈停利、固定風險反推整數股數與同產業上限測試通過")
     test_p2_atr_box_rs_vol_contraction_and_heatmap()
     print("[PASS] P2 ATR箱高正規化、箱內量縮、RS60相對強弱與 5x5 參數穩健度熱力圖測試通過")
+    test_qa_consistency_dual_axis_and_low_sample_regressions()
+    print("[PASS] QA 跨重載一致性、獨立回撤雙座標軸、K線歷史聚焦標籤與低樣本灰階測試通過")
     test_full_market_universe_and_batch_loader()
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
     test_line_bot_notify_formatting_and_config()

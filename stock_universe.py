@@ -210,18 +210,16 @@ def fetch_full_market_quotes(force_refresh: bool = False) -> List[Dict]:
     return items
 
 
-def get_liquid_market_tickers(
+def get_liquid_market_funnel(
     min_lots: float = 1000.0,
     min_turnover_m: float = 50.0,
     include_etf: bool = False,
     max_stocks: Optional[int] = None,
     force_refresh: bool = False,
-) -> Tuple[List[str], int]:
+) -> Tuple[List[str], int, int]:
     """
-    篩選全市場上市＋上櫃活躍股，排除無量冷門股：
-    - 保留條件：(單日成交張數 >= min_lots) 或 (min_turnover_m > 0 且 單日成交額 >= min_turnover_m 百萬)
-    - 依成交金額由高到低排序（最具市場代表性的熱門股優先）。
-    - 回傳: (符合條件的代碼清單, 全市場總掃描母體檔數)
+    回傳全市場篩選三階段漏斗明細：
+    (最終納入代碼清單, 上市櫃總母體檔數, 符合流動性門檻總檔數)
     """
     quotes = fetch_full_market_quotes(force_refresh=force_refresh)
     universe_pool = [
@@ -236,13 +234,38 @@ def get_liquid_market_tickers(
         if lots_ok or val_ok:
             qualified.append(q)
 
-    # 依成交金額（流動性深度）由大到小排序
     qualified.sort(key=lambda x: (float(x.get("turnover_m", 0.0)), float(x.get("lots", 0.0))), reverse=True)
+    total_qualified = len(qualified)
 
     if max_stocks is not None and max_stocks > 0:
-        qualified = qualified[: int(max_stocks)]
+        selected = qualified[: int(max_stocks)]
+    else:
+        selected = qualified
 
-    return [str(q["code"]) for q in qualified], total_universe
+    return [str(q["code"]) for q in selected], total_universe, total_qualified
+
+
+def get_liquid_market_tickers(
+    min_lots: float = 1000.0,
+    min_turnover_m: float = 50.0,
+    include_etf: bool = False,
+    max_stocks: Optional[int] = None,
+    force_refresh: bool = False,
+) -> Tuple[List[str], int]:
+    """
+    篩選全市場上市＋上櫃活躍股，排除無量冷門股：
+    - 保留條件：(單日成交張數 >= min_lots) 或 (min_turnover_m > 0 且 單日成交額 >= min_turnover_m 百萬)
+    - 依成交金額由高到低排序（最具市場代表性的熱門股優先）。
+    - 回傳: (符合條件的代碼清單, 全市場總掃描母體檔數)
+    """
+    codes, total_universe, _ = get_liquid_market_funnel(
+        min_lots=min_lots,
+        min_turnover_m=min_turnover_m,
+        include_etf=include_etf,
+        max_stocks=max_stocks,
+        force_refresh=force_refresh,
+    )
+    return codes, total_universe
 
 
 def normalize_code(raw: str) -> str:

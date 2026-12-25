@@ -1528,6 +1528,10 @@ def run_parameter_heatmap(
     nb_tot = max(1, len(neighbors))
     grid_pass = sum(1 for c in all_cells if _pass_oos(c))
     grid_pos = sum(1 for c in all_cells if float(c["oos"].get("total_return_pct", 0.0)) > 0)
+    low_sample_cnt = sum(
+        1 for c in all_cells if int(c["oos"].get("total_trades", 0)) < MIN_RELIABLE_SAMPLE_SIZE
+    )
+    active_oos_trades = int(grid[active_r_idx][active_c_idx]["oos"].get("total_trades", 0))
 
     nb_ratio = nb_pass / nb_tot
     if nb_ratio >= 0.75:
@@ -1547,6 +1551,7 @@ def run_parameter_heatmap(
         "active_c_idx": active_c_idx,
         "grid": grid,
         "oos_split_date": oos_split_date,
+        "min_reliable_sample": MIN_RELIABLE_SAMPLE_SIZE,
         "diagnosis": {
             "status": status,
             "neighbor_pass": nb_pass,
@@ -1554,5 +1559,7 @@ def run_parameter_heatmap(
             "grid_pass": grid_pass,
             "grid_positive_oos": grid_pos,
             "grid_total": len(all_cells),
+            "low_sample_cells": low_sample_cnt,
+            "active_oos_trades": active_oos_trades,
         },
     }
