@@ -36,7 +36,7 @@ from patterns.trend_breakout import (
 )
 from patterns.w_bottom import WBottomConfig, detect_w_bottoms
 from scanner import scan_daily_signals
-from stock_universe import get_liquid_market_tickers, get_stock_name
+from stock_universe import get_liquid_market_tickers, get_stock_name, get_stock_sector
 
 
 def _make_synthetic_w_bottom_df(base_shares: float = 1_500_000.0) -> pd.DataFrame:
@@ -498,6 +498,118 @@ def test_p0_benchmark_and_is_oos_split_invariants():
     assert "買進持有(%)" in port_res["per_stock_df"].columns and "策略報酬(%)" in port_res["per_stock_df"].columns
 
 
+def test_p1_simplified_exits_and_risk_sizing():
+    """驗證 P1 簡化出場（關閉冗餘固定 -7%/-12%、支援 ATR 初始停損與 ATR 吊燈停利）、固定風險反推股數與同產業上限。"""
+    default_bc = BacktestConfig()
+    assert default_bc.use_pct_stop is False and default_bc.use_trailing_stop is False
+    assert default_bc.use_atr_stop is True and default_bc.main_exit_mode == "channel"
+
+    # 1. 驗證 ATR 吊燈移動停損模式（main_exit_mode="atr_trail"）：大漲創高後回落 >= K * ATR14 觸發出場
+    d0 = dt.date(2025, 1, 1)
+    rows = []
+    for i in range(78):
+        if i < 45:
+            c, h, l_px = 90.0 + i * 0.15, 91.0 + i * 0.15, 89.0 + i * 0.15
+        elif i < 66:
+            c, h, l_px = 98.0, 100.0, 96.0  # 箱型 96~100, TR 約 4.0 -> ATR14 約 4.0
+        elif i == 66:
+            c, h, l_px = 101.5, 102.0, 99.5  # 突破箱頂 100
+        elif i == 67:
+            c, h, l_px = 102.0, 103.0, 101.0  # 隔日開盤買進 102.0
+        elif i < 73:
+            c = 104.0 + (i - 67) * 4.0       # 波段一路漲到 124.0
+            h, l_px = c + 2.0, c - 2.0
+        elif i == 73:
+            c, h, l_px = 108.0, 118.0, 107.0  # 從最高收盤 124 回落 16 元 (>= 3.0 * ATR) 但仍高於箱頂 100 與 20日低點 96！
+        else:
+            c, h, l_px = 107.0, 108.0, 106.0
+        vol = 3_500_000.0 if i == 66 else 1_500_000.0
+        rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": c,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": vol,
+            }
+        )
+    df_trend = pd.DataFrame(rows)
+    tc = TrendBreakoutConfig(entry_lookback=20, exit_lookback=20, max_box_height_pct=15.0, vol_multiplier=1.5)
+
+    # 切到 ATR 吊燈主出場 (3.0x ATR) 必須在第 73 天觸發、第 74 天開盤出場
+    bc_atr_trail = BacktestConfig(
+        strategy_type="trend",
+        main_exit_mode="atr_trail",
+        atr_trail_multiplier=3.0,
+    )
+    res_atr = simulate_stock_trades("2330", df_trend, WBottomConfig(), bc_atr_trail, trend_config=tc)
+    assert len(res_atr["trades"]) == 1
+    assert "ATR吊燈停利" in res_atr["trades"][0].exit_reason
+
+    # 2. 驗證固定風險反推整數股數：高波動寬停損股 vs 低波動窄停損股，寬停損股買進金額與股數必須自動縮小
+    rows_wide = []
+    for i in range(78):
+        if i < 45:
+            c, h, l_px = 90.0 + i * 0.15, 92.0 + i * 0.15, 88.0 + i * 0.15
+        elif i < 66:
+            c, h, l_px = 96.0, 100.0, 88.0  # 較寬箱型與波動 (ATR 約 12 -> 停損距離較寬)
+        elif i == 66:
+            c, h, l_px = 102.0, 103.0, 99.0
+        elif i == 67:
+            c, h, l_px = 105.0, 106.0, 104.0  # 開盤跳高到 105 (離跌回箱頂 95 達 ~9.5% 停損距離)
+        else:
+            c, h, l_px = 106.0, 107.0, 105.0
+        vol = 3_500_000.0 if i == 66 else 1_500_000.0
+        rows_wide.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": c,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": vol,
+            }
+        )
+    df_wide = pd.DataFrame(rows_wide)
+    tc_wide = TrendBreakoutConfig(entry_lookback=20, exit_lookback=20, max_box_height_pct=20.0, vol_multiplier=1.5)
+    bc_box_only = BacktestConfig(strategy_type="trend", use_atr_stop=False, box_reentry_stop_pct=5.0)
+
+    # 2330 (窄停損: 進場 102 -> 停損 96, 距離約 6%) vs 2881 (寬停損: 進場 105 -> 停損 95, 距離約 9.5%)
+    port_risk = run_portfolio_backtest(
+        {"2330": df_trend, "2881": df_wide},
+        WBottomConfig(),
+        bc_box_only,
+        trend_config=tc_wide,
+        max_positions=5,
+        sizing_mode="risk",
+        risk_per_trade_pct=1.0,
+        max_position_pct=40.0,
+        max_per_sector=2,
+    )
+    tr_by_code = {t.code: t for t in port_risk["portfolio_trades"]}
+    assert "2330" in tr_by_code and "2881" in tr_by_code
+    assert isinstance(tr_by_code["2330"].shares, int) and tr_by_code["2330"].shares > tr_by_code["2881"].shares
+    assert tr_by_code["2330"].alloc_capital > tr_by_code["2881"].alloc_capital
+    assert tr_by_code["2881"].risk_budget_pct <= 1.05
+
+    # 3. 驗證同產業集中度上限（max_per_sector=2）：3 檔半導體同日突破時只買前 2 檔，第 3 檔計入 skipped_sector_cap
+    assert get_stock_sector("2330") == "半導體" and get_stock_sector("2454") == "半導體" and get_stock_sector("2303") == "半導體"
+    port_sec = run_portfolio_backtest(
+        {"2330": df_trend, "2454": df_trend.copy(), "2303": df_trend.copy()},
+        WBottomConfig(),
+        bc_box_only,
+        trend_config=tc_wide,
+        max_positions=5,
+        sizing_mode="risk",
+        risk_per_trade_pct=1.0,
+        max_position_pct=25.0,
+        max_per_sector=2,
+    )
+    assert len(port_sec["portfolio_trades"]) == 2
+    assert port_sec["sizing_summary"]["skipped_sector_cap"] == 1
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
@@ -505,6 +617,8 @@ if __name__ == "__main__":
     print("[PASS] 假突破跌回箱型停損 (-2.5%) 觸發邏輯測試通過")
     test_p0_benchmark_and_is_oos_split_invariants()
     print("[PASS] P0 買進持有/0050 對照、IS/OOS 複利與獨立回撤守恆測試通過")
+    test_p1_simplified_exits_and_risk_sizing()
+    print("[PASS] P1 簡化出場、ATR吊燈停利、固定風險反推整數股數與同產業上限測試通過")
     test_full_market_universe_and_batch_loader()
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
     test_line_bot_notify_formatting_and_config()

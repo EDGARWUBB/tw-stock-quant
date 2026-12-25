@@ -224,15 +224,32 @@ with h_c3:
             entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, 40, 5)
             max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 15, 1))
             vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.5, 0.1)
-            box_reentry_stop_pct = st.slider("🛡️ 假突破停損：跌回箱頂 (%)", 1.0, 7.0, 5.0, 0.5)
-            exit_lookback = st.slider("💰 波段停利：跌破近 M 日低點", 5, 30, 20, 1)
-            st.caption("🔒 已內建：真橫盤防斜坡、站上 MA60 季線、隔日跳空 >5% 或離箱頂 >10% 不追高、高點回落 12% 鎖利、最大 -7% 硬停損。")
+            exit_mode_ui = st.radio(
+                "💰 波段主出場（二選一，不疊加干擾）",
+                options=["📉 M日低點通道 (預設)", "🕯️ ATR 吊燈移動停損"],
+                horizontal=True,
+            )
+            if exit_mode_ui.startswith("📉"):
+                main_exit_mode = "channel"
+                exit_lookback = st.slider("📉 波段停利：跌破近 M 日低點", 5, 35, 20, 1)
+                atr_trail_multiplier = 3.5
+            else:
+                main_exit_mode = "atr_trail"
+                atr_trail_multiplier = st.slider("🕯️ 最高收盤回落 K × ATR14 出場", 2.0, 5.0, 3.5, 0.25)
+                exit_lookback = 20
+
+            box_reentry_stop_pct = st.slider("🛡️ 結構停損：跌回箱頂 (%)", 2.0, 7.0, 5.0, 0.5)
+            atr_stop_multiplier = st.slider("📐 波動停損上限 (K × ATR14)", 1.5, 4.0, 2.0, 0.25)
+            st.caption(
+                "🔒 已精簡出場：僅留「單一初始防線（跌回箱頂 5% / ATR 保護）」＋「單一波段主出場」，已拿掉冗餘固定 -7% 與固定 -12% 移動停損。"
+            )
 
             use_vol_filter = vol_multiplier > 1.0
             use_box_tightness_filter = True
             use_box_reentry_stop = True
+            use_atr_stop = True
             use_ma_filter, trend_ma_period, require_ma_align = True, 60, True
-            use_channel_exit = True
+            use_channel_exit = main_exit_mode == "channel"
             trailing_stop_pct = 12.0
             use_time_stop = False
             pivot_window, min_bars, max_bars = 5, 10, 55
@@ -242,15 +259,22 @@ with h_c3:
             min_bars, max_bars = st.slider("📐 兩腳間隔範圍 (日)", 8, 80, (10, 55))
             min_depth_pct = st.slider("📏 頸線最小深度 (%)", 4.0, 20.0, 6.0, 0.5)
             vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.3, 0.1)
-            target_multiplier = st.slider("💰 等幅停利倍數", 0.8, 2.5, 1.2, 0.1)
-            st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳停損、隔日跳空 >5% 或離頸線 >10% 不追高、高點回落 10% 鎖利。")
+            use_target_tp = st.checkbox("🎯 啟用等幅滿足停利（關閉則改走順勢追蹤）", value=True)
+            target_multiplier = (
+                st.slider("💰 等幅停利倍數", 0.8, 2.5, 1.2, 0.1) if use_target_tp else 1.2
+            )
+            atr_stop_multiplier = st.slider("📐 波動停損上限 (K × ATR14)", 1.5, 4.0, 2.0, 0.25)
+            st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳 / ATR 停損、20日低點防守、隔日跳空 >5% 不追高。")
 
             pivot_window = 5
             min_foot_diff, max_foot_diff = -3.0, 5.0
             use_vol_filter = vol_multiplier > 1.0
-            use_foot_stop, use_target_tp = True, True
+            use_foot_stop = True
+            use_atr_stop = True
+            main_exit_mode = "channel"
+            atr_trail_multiplier = 3.5
             trailing_stop_pct = 10.0
-            use_time_stop = True
+            use_time_stop = False
             entry_lookback, exit_lookback, use_ma_filter = 40, 20, True
             trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
             use_box_tightness_filter, max_box_height_pct = True, 15.0
@@ -276,8 +300,8 @@ with h_c3:
             fee_discount = st.number_input("手續費折數", 0.10, 1.00, 0.28, 0.02)
 
         use_chase_filter, max_next_open_gap_pct, max_entry_chase_pct = True, 5.0, 10.0
-        use_pct_stop, stop_loss_pct = True, 7.0
-        use_trailing_stop = True
+        use_pct_stop, stop_loss_pct = False, 7.0
+        use_trailing_stop = False
         max_hold_days = 45
         slippage_pct = 0.10
 
@@ -320,8 +344,12 @@ bt_cfg = BacktestConfig(
     use_chase_filter=use_chase_filter,
     max_next_open_gap_pct=float(max_next_open_gap_pct),
     max_entry_chase_pct=float(max_entry_chase_pct),
+    use_atr_stop=use_atr_stop,
+    atr_stop_multiplier=float(atr_stop_multiplier),
     use_pct_stop=use_pct_stop,
     stop_loss_pct=float(stop_loss_pct),
+    main_exit_mode=main_exit_mode,
+    atr_trail_multiplier=float(atr_trail_multiplier),
     use_trailing_stop=use_trailing_stop,
     trailing_stop_pct=float(trailing_stop_pct),
     use_time_stop=use_time_stop,
@@ -663,9 +691,14 @@ with tab2:
             recent_breakout_bars=recent_bars_scan,
             watch_distance_pct=watch_dist_scan,
             stop_loss_pct=bt_cfg.stop_loss_pct,
+            use_pct_stop=bt_cfg.use_pct_stop,
+            use_atr_stop=bt_cfg.use_atr_stop,
+            atr_stop_multiplier=bt_cfg.atr_stop_multiplier,
             use_box_reentry_stop=bt_cfg.use_box_reentry_stop,
             box_reentry_stop_pct=bt_cfg.box_reentry_stop_pct,
             target_multiplier=bt_cfg.target_multiplier,
+            risk_per_trade_pct=1.0,
+            account_capital=float(initial_capital),
         )
         prog_s.empty()
 
@@ -761,8 +794,33 @@ with tab3:
         )
     with b_c2:
         with st.popover("組合設定", use_container_width=True):
-            max_bt_stocks = st.slider("全市場前 N 檔", 50, 600, 250, 50)
-            max_positions = st.slider("最多同時持倉", 1, 20, 5)
+            sizing_ui = st.radio(
+                "⚖️ 部位資金配置",
+                options=["🎯 固定風險反推股數 (推薦)", "📦 等權空位均分"],
+                index=0,
+            )
+            sizing_mode = "risk" if sizing_ui.startswith("🎯") else "equal"
+            if sizing_mode == "risk":
+                risk_per_trade_pct = st.slider(
+                    "🛡️ 單筆最大風險 (% 總資金)",
+                    0.25,
+                    2.50,
+                    1.00,
+                    0.25,
+                    help="依『進場價 → 初始停損價（含台股稅費滑價）』距離反推買進整數股數：停損越寬買越少，控制每筆最大虧損於 0.5%~1.0% 總資金。",
+                )
+            else:
+                risk_per_trade_pct = 1.00
+            max_positions = st.slider("🔢 最多同時持倉檔數", 1, 20, 5)
+            max_position_pct = float(st.slider("🧱 單檔最高倉位上限 (%)", 10, 50, 25, 5))
+            max_per_sector = st.slider(
+                "🏭 同產業最多同時持倉 (0=不限)",
+                0,
+                10,
+                2,
+                help="避免多頭時訊號同時擠在半導體或金融股導致高度相關曝險。",
+            )
+            max_bt_stocks = st.slider("🌐 全市場前 N 檔", 50, 600, 250, 50)
 
     custom_bt_str = default_pool_str
     if pool_mode_bt == "✏️ 自訂":
@@ -799,7 +857,7 @@ with tab3:
             bm_df_bt = load_stock_data("^TWII", start_date=start_str, end_date=end_str)
             bm_label_bt = "加權指數 B&H"
 
-        prog.progress(0.97, text="模擬組合交易與 IS/OOS 分段...")
+        prog.progress(0.97, text="模擬風險倉位組合交易與 IS/OOS 分段...")
         st.session_state["port_res"] = run_portfolio_backtest(
             stock_dfs_bt,
             w_cfg,
@@ -810,6 +868,10 @@ with tab3:
             benchmark_df=bm_df_bt,
             benchmark_label=bm_label_bt,
             oos_split_date=oos_split_str,
+            sizing_mode=sizing_mode,
+            risk_per_trade_pct=float(risk_per_trade_pct),
+            max_position_pct=float(max_position_pct),
+            max_per_sector=int(max_per_sector),
         )
         prog.empty()
         st.session_state["port_strat"] = strategy_type
@@ -822,6 +884,7 @@ with tab3:
         pm = pres["portfolio_metrics"]
         sp_port = pres["split_metrics"]
         pm_oos = sp_port["oos"]
+        sz = pres.get("sizing_summary", {})
         bm_label_disp = pres.get("benchmark_label", "0050 買進持有")
         bm_short_col = "0050 B&H" if "0050" in bm_label_disp else "大盤 B&H"
         used_max_pos = st.session_state.get("port_max_pos", max_positions)
@@ -883,30 +946,46 @@ with tab3:
             hide_index=True,
         )
 
+        sz_mode_used = sz.get("sizing_mode", "risk")
+        sz_tag = (
+            f"單筆風險 {sz.get('risk_per_trade_pct', 1.0):g}% / 單檔≤{sz.get('max_position_pct', 25):g}%"
+            if sz_mode_used == "risk"
+            else f"等權均分 / 單檔≤{sz.get('max_position_pct', 25):g}%"
+        )
+        sec_tag = (
+            f" / 同產業≤{sz.get('max_per_sector', 2)}檔"
+            if sz.get("max_per_sector", 0) > 0
+            else ""
+        )
+
         if not pres["equity_df"].empty:
             render_equity_chart(
                 pres["equity_df"],
-                title=f"組合淨值 vs {bm_label_disp} ({st.session_state.get('port_cnt', 0)} 檔 / 持倉上限 {used_max_pos} 檔)",
+                title=f"組合淨值 vs {bm_label_disp} ({st.session_state.get('port_cnt', 0)}檔｜上限{used_max_pos}檔｜{sz_tag}{sec_tag})",
                 chart_height=280,
                 benchmark_label=bm_label_disp,
                 oos_split_date=split_used,
             )
 
-        skipped_full = max(0, sm["total_trades"] - pm["total_trades"])
         sample_warn_part = (
             f"⚠️ <b>樣本外執行筆數僅 {pm_oos.get('total_trades', 0)} 筆（&lt;{MIN_RELIABLE_SAMPLE_SIZE} 筆）</b>，統計誤差仍大；"
             if pm_oos.get("total_trades", 0) < MIN_RELIABLE_SAMPLE_SIZE
             else f"✅ 樣本外已執行 <b>{pm_oos.get('total_trades', 0)} 筆</b>（≥{MIN_RELIABLE_SAMPLE_SIZE} 筆）；"
         )
+        sizing_telemetry = (
+            f"平均單筆倉位 <b>{sz.get('avg_alloc_pct', 0.0):.1f}%</b>（平均風險 <b>{sz.get('avg_risk_pct', 0.0):.2f}%</b>、平均總水位 <b>{sz.get('avg_exposure_pct', 0.0):.1f}%</b>）；"
+            f"全池共觸發 {sm['total_trades']} 筆（滿倉略過 {sz.get('skipped_max_pos', 0)} 筆、"
+            f"同產業上限略過 {sz.get('skipped_sector_cap', 0)} 筆、現金不足略過 {sz.get('skipped_cash', 0)} 筆；"
+            f"全池未限倉 PF 為 {sm['profit_factor']:.2f}）。"
+        )
         w_note_part = (
-            "<br/>📐 <b>策略特性提醒</b>：W 底預設啟用等幅滿足點停利，會截斷右尾大波段贏家，長期期望值與 PF 通常弱於讓獲利奔跑的箱型突破。"
+            "<br/>📐 <b>策略特性提醒</b>：W 底若開啟等幅滿足停利會截斷右尾大波段贏家，可於右上角「⚙️ 參數」關閉等幅停利改走順勢追蹤比較。"
             if strategy_type == "w_bottom"
             else ""
         )
         st.markdown(
             f'<div class="warn-pill">{sample_warn_part}'
-            f'上方指標均以「固定初始資金、最多同時持倉 <b>{used_max_pos} 檔</b>」實際買進部位計算'
-            f'（全池共觸發 {sm["total_trades"]} 筆，滿倉略過 {skipped_full} 筆；全池重疊未限倉 PF 為 {sm["profit_factor"]:.2f}）。<br/>'
+            f'實盤倉位設定：<b>{sz_tag}{sec_tag}</b>，{sizing_telemetry}<br/>'
             f'📌 <b>存活者偏誤提醒</b>：精選 42 檔與全市場活躍股皆由當前在市名單篩選（免費資料源不含歷史下市／踢出成分股），回測天生偏樂觀，實盤評估請以<b>樣本外 (OOS)</b> 為準。'
             f"{w_note_part}</div>",
             unsafe_allow_html=True,

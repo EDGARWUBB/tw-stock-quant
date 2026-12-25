@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -17,11 +17,12 @@ import pandas as pd
 from patterns.trend_breakout import (
     TrendBreakoutConfig,
     TrendSignal,
+    compute_causal_atr,
     compute_trend_indicators,
     detect_trend_breakouts,
 )
 from patterns.w_bottom import WBottomConfig, WBottomPattern, detect_w_bottoms
-from stock_universe import get_stock_name, is_etf, normalize_code
+from stock_universe import get_stock_name, get_stock_sector, is_etf, normalize_code
 
 
 @dataclass
@@ -37,19 +38,24 @@ class BacktestConfig:
     use_chase_filter: bool = True       # 隔日開盤跳空過高不追買
     max_next_open_gap_pct: float = 5.0  # 隔日開盤相對突破日收盤跳空上限 (%)
     max_entry_chase_pct: float = 10.0   # 隔日開盤相對箱頂／頸線累計上限 (%)
-    use_pct_stop: bool = True           # 固定百分比停損
+    # P1 簡化出場架構：單一初始防線（結構停損 + 波動率 ATR 保護）+ 單一波段主出場（二選一，不疊床架屋）
+    use_atr_stop: bool = True           # 波動率正規化初始停損（進場價 - K * ATR14，取代僵化固定 -7%）
+    atr_stop_multiplier: float = 2.0    # 初始 ATR 停損倍數（預設 2.0x ATR14）
+    use_pct_stop: bool = False          # 舊版固定百分比停損（預設關閉，避免與結構／ATR 停損重複干擾）
     stop_loss_pct: float = 7.0          # 固定停損幅度 (%)
-    use_trailing_stop: bool = True      # 移動停損（自最高收盤回落）
-    trailing_stop_pct: float = 12.0     # 移動停損回落幅度 (%)
+    main_exit_mode: str = "channel"     # 主出場二選一: "channel" (跌破 M 日低點通道) | "atr_trail" (ATR 吊燈移動停損)
+    atr_trail_multiplier: float = 3.5   # ATR 吊燈移動停損倍數（highest_close - K * ATR14，預設 3.5x）
+    use_trailing_stop: bool = False     # 舊版固定 % 移動停損（預設關閉，實測易在波動放大時把大波段贏家洗出場）
+    trailing_stop_pct: float = 12.0     # 固定移動停損回落幅度 (%)
     use_time_stop: bool = False         # 時間到期出場（順勢策略預設關閉讓獲利奔跑）
     max_hold_days: int = 50             # 最長持有交易日數
     # 順勢突破專屬出場
     use_box_reentry_stop: bool = True   # 假突破停損：收盤跌回箱頂下方 X% 視為突破失敗出場
-    box_reentry_stop_pct: float = 5.0   # 跌回箱頂下方幅度 (%)，網格驗證最佳預設 5.0%
-    use_channel_exit: bool = True       # 跌破過去 M 日最低價平倉出場（海龜通道出場）
+    box_reentry_stop_pct: float = 5.0   # 跌回箱頂下方幅度 (%)，預設 5.0%
+    use_channel_exit: bool = True       # 跌破過去 M 日最低價平倉出場（當 main_exit_mode == "channel" 時生效）
     # W 底專屬出場
     use_foot_stop: bool = True          # 跌破右腳低點 L2 停損
-    use_target_tp: bool = True          # W 底等幅滿足點停利
+    use_target_tp: bool = True          # W 底等幅滿足點停利（可關閉改走通道／ATR 順勢追蹤）
     target_multiplier: float = 1.2      # 等幅目標倍數
 
 
@@ -76,6 +82,14 @@ class TradeRecord:
     target_price: Optional[float] = None
     w_pattern: Optional[WBottomPattern] = None
     trend_signal: Optional[TrendSignal] = None
+    # P1 風險倉位與進場初始停損資訊（全數僅依進場當下已知因果資訊計算）
+    initial_stop_price: float = 0.0
+    stop_distance_pct: float = 0.0
+    shares: int = 0
+    alloc_capital: float = 0.0
+    alloc_pct: float = 0.0
+    risk_budget_pct: float = 0.0
+    sector: str = ""
 
     def priority_score(self) -> float:
         """
@@ -446,9 +460,12 @@ def simulate_stock_trades(
     near_trend: Optional[TrendSignal] = None
     ind_df = pd.DataFrame()
 
+    sector_name = get_stock_sector(clean_code)
+
     if bt_config.strategy_type == "trend":
         ind_df = compute_trend_indicators(df, t_cfg)
         exit_channel_arr = ind_df["exit_channel"].to_numpy(dtype=float)
+        atr_arr = ind_df["atr14"].to_numpy(dtype=float)
         triggered_trend, near_trend = detect_trend_breakouts(df, t_cfg)
 
         for sig in triggered_trend:
@@ -488,8 +505,41 @@ def simulate_stock_trades(
                     skipped_chase += 1
                     continue
 
-            highest_close = closes[entry_idx]
+            # 進場開盤當下已知的因果 ATR（截至昨日 sig_idx 收盤，絕不使用進場當日尚未走完的高低點）
+            entry_atr = (
+                float(atr_arr[sig_idx])
+                if (not np.isnan(atr_arr[sig_idx]) and atr_arr[sig_idx] > 0)
+                else raw_entry * 0.03
+            )
             box_fail_price = sig.breakout_level * (1.0 - bt_config.box_reentry_stop_pct / 100.0)
+            atr_stop_price = raw_entry - bt_config.atr_stop_multiplier * entry_atr
+
+            # 計算進場當下已知的有效初始停損價（供風險倉位反推買進股數）
+            stop_candidates: List[float] = []
+            if bt_config.use_box_reentry_stop and 0 < box_fail_price < raw_entry:
+                stop_candidates.append(box_fail_price)
+            if bt_config.use_atr_stop and 0 < atr_stop_price < raw_entry:
+                stop_candidates.append(atr_stop_price)
+            if bt_config.use_pct_stop:
+                pct_px = raw_entry * (1.0 - bt_config.stop_loss_pct / 100.0)
+                if 0 < pct_px < raw_entry:
+                    stop_candidates.append(pct_px)
+            if (
+                bt_config.main_exit_mode == "channel"
+                and bt_config.use_channel_exit
+                and not np.isnan(exit_channel_arr[sig_idx])
+                and 0 < float(exit_channel_arr[sig_idx]) < raw_entry
+            ):
+                stop_candidates.append(float(exit_channel_arr[sig_idx]))
+
+            init_stop_px = max(stop_candidates) if stop_candidates else raw_entry * 0.93
+            stop_dist_pct = (
+                max(2.0, (raw_entry - init_stop_px) / raw_entry * 100.0)
+                if raw_entry > 0
+                else 7.0
+            )
+
+            highest_close = closes[entry_idx]
             exit_idx = n - 1
             raw_exit = float(closes[n - 1])
             exit_reason = "持倉中 (順勢續抱)"
@@ -501,23 +551,34 @@ def simulate_stock_trades(
                 hold_bars = i - entry_idx + 1
 
                 trigger_reason: Optional[str] = None
-                # 1. 假突破停損：收盤跌回箱頂下方 X% 進入箱型整理區，視為突破失敗提早止血
+                # 1. 初始防線 A（結構性假突破停損）：收盤跌回箱頂下方 X%
                 if bt_config.use_box_reentry_stop and closes[i] <= box_fail_price:
                     trigger_reason = f"跌回箱型停損(-{bt_config.box_reentry_stop_pct:.1f}%)"
-                # 2. 固定百分比初始停損（防止跳空過高買進時離箱頂太遠）
+                # 2. 初始防線 B（波動率 ATR 初始停損）：防止隔日開盤跳空追買時離箱頂太遠
+                elif bt_config.use_atr_stop and closes[i] <= atr_stop_price:
+                    trigger_reason = f"ATR初始停損(-{bt_config.atr_stop_multiplier:.1f}ATR)"
+                # （向下相容）舊版固定百分比停損，預設關閉
                 elif (
                     bt_config.use_pct_stop
                     and ((closes[i] - raw_entry) / raw_entry * 100.0) <= -bt_config.stop_loss_pct
                 ):
                     trigger_reason = f"固定停損(-{bt_config.stop_loss_pct:.1f}%)"
-                # 3. 海龜通道出場：跌破過去 M 日最低價平倉（讓波段獲利奔跑）
+                # 3. 單一波段主出場（二選一：M日低點通道 或 ATR 吊燈移動停損，互不打架）
                 elif (
-                    bt_config.use_channel_exit
+                    bt_config.main_exit_mode == "channel"
+                    and bt_config.use_channel_exit
                     and (not np.isnan(exit_channel_arr[i]))
                     and closes[i] < exit_channel_arr[i]
                 ):
                     trigger_reason = f"跌破{t_cfg.exit_lookback}日低點出場"
-                # 3. 移動停損（最高收盤回落）
+                elif (
+                    bt_config.main_exit_mode == "atr_trail"
+                    and (not np.isnan(atr_arr[i]))
+                    and atr_arr[i] > 0
+                    and closes[i] <= (highest_close - bt_config.atr_trail_multiplier * atr_arr[i])
+                ):
+                    trigger_reason = f"ATR吊燈停利(-{bt_config.atr_trail_multiplier:.1f}ATR)"
+                # （向下相容）舊版固定百分比移動停損，預設關閉
                 elif (
                     bt_config.use_trailing_stop
                     and highest_close > 0
@@ -525,7 +586,7 @@ def simulate_stock_trades(
                     >= bt_config.trailing_stop_pct
                 ):
                     trigger_reason = f"移動停利/停損(-{bt_config.trailing_stop_pct:.1f}%)"
-                # 4. 時間出場（可選）
+                # 4. 時間出場（預設關閉）
                 elif bt_config.use_time_stop and hold_bars >= bt_config.max_hold_days:
                     trigger_reason = f"時間出場({bt_config.max_hold_days}日)"
 
@@ -566,11 +627,17 @@ def simulate_stock_trades(
                     support_price=round(sig.defense_low, 2),
                     target_price=None,
                     trend_signal=sig,
+                    initial_stop_price=round(init_stop_px, 2),
+                    stop_distance_pct=round(stop_dist_pct, 2),
+                    sector=sector_name,
                 )
             )
 
     else:
         # W 底頸線突破做多策略
+        ind_df = compute_trend_indicators(df, t_cfg)
+        exit_channel_arr = ind_df["exit_channel"].to_numpy(dtype=float)
+        atr_arr = compute_causal_atr(df, period=14).to_numpy(dtype=float)
         triggered_w, forming_w = detect_w_bottoms(df, w_config)
 
         for pat in triggered_w:
@@ -611,6 +678,30 @@ def simulate_stock_trades(
                     skipped_chase += 1
                     continue
 
+            entry_atr = (
+                float(atr_arr[sig_idx])
+                if (not np.isnan(atr_arr[sig_idx]) and atr_arr[sig_idx] > 0)
+                else raw_entry * 0.03
+            )
+            atr_stop_price = raw_entry - bt_config.atr_stop_multiplier * entry_atr
+
+            w_stops: List[float] = []
+            if bt_config.use_foot_stop and 0 < pat.l2_low < raw_entry:
+                w_stops.append(float(pat.l2_low))
+            if bt_config.use_atr_stop and 0 < atr_stop_price < raw_entry:
+                w_stops.append(atr_stop_price)
+            if bt_config.use_pct_stop:
+                pct_px = raw_entry * (1.0 - bt_config.stop_loss_pct / 100.0)
+                if 0 < pct_px < raw_entry:
+                    w_stops.append(pct_px)
+
+            init_stop_px = max(w_stops) if w_stops else raw_entry * 0.93
+            stop_dist_pct = (
+                max(2.0, (raw_entry - init_stop_px) / raw_entry * 100.0)
+                if raw_entry > 0
+                else 7.0
+            )
+
             target_price = pat.measured_target(bt_config.target_multiplier)
             highest_close = closes[entry_idx]
             exit_idx = n - 1
@@ -626,6 +717,8 @@ def simulate_stock_trades(
                 trigger_reason = None
                 if bt_config.use_foot_stop and closes[i] < pat.l2_low:
                     trigger_reason = "跌破右腳停損"
+                elif bt_config.use_atr_stop and closes[i] <= atr_stop_price:
+                    trigger_reason = f"ATR初始停損(-{bt_config.atr_stop_multiplier:.1f}ATR)"
                 elif (
                     bt_config.use_pct_stop
                     and ((closes[i] - raw_entry) / raw_entry * 100.0) <= -bt_config.stop_loss_pct
@@ -633,6 +726,20 @@ def simulate_stock_trades(
                     trigger_reason = f"固定停損(-{bt_config.stop_loss_pct:.1f}%)"
                 elif bt_config.use_target_tp and closes[i] >= target_price:
                     trigger_reason = "等幅滿足停利"
+                elif (
+                    bt_config.main_exit_mode == "channel"
+                    and bt_config.use_channel_exit
+                    and (not np.isnan(exit_channel_arr[i]))
+                    and closes[i] < exit_channel_arr[i]
+                ):
+                    trigger_reason = f"跌破{t_cfg.exit_lookback}日低點出場"
+                elif (
+                    bt_config.main_exit_mode == "atr_trail"
+                    and (not np.isnan(atr_arr[i]))
+                    and atr_arr[i] > 0
+                    and closes[i] <= (highest_close - bt_config.atr_trail_multiplier * atr_arr[i])
+                ):
+                    trigger_reason = f"ATR吊燈停利(-{bt_config.atr_trail_multiplier:.1f}ATR)"
                 elif (
                     bt_config.use_trailing_stop
                     and highest_close > 0
@@ -678,8 +785,11 @@ def simulate_stock_trades(
                     is_open=is_open,
                     breakout_price=round(pat.neckline, 2),
                     support_price=round(pat.l2_low, 2),
-                    target_price=round(target_price, 2),
+                    target_price=round(target_price, 2) if bt_config.use_target_tp else None,
                     w_pattern=pat,
+                    initial_stop_price=round(init_stop_px, 2),
+                    stop_distance_pct=round(stop_dist_pct, 2),
+                    sector=sector_name,
                 )
             )
 
@@ -761,27 +871,32 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
     if not trades:
         return pd.DataFrame()
 
+    has_sizing = any(t.shares > 0 for t in trades)
     rows = []
     for idx, t in enumerate(trades, start=1):
         if compact_mobile:
-            rows.append(
-                {
-                    "#": idx,
-                    "標的": f"{t.code} {t.name}",
-                    "進場日": t.entry_date,
-                    "進→出價": f"{t.entry_price} → {t.exit_price}",
-                    "淨報酬(%)": t.net_return_pct,
-                    "天數": t.hold_days,
-                    "出場原因": t.exit_reason,
-                }
-            )
+            row_c = {
+                "#": idx,
+                "標的": f"{t.code} {t.name}",
+                "進場日": t.entry_date,
+                "進→出價": f"{t.entry_price} → {t.exit_price}",
+            }
+            if has_sizing:
+                row_c["股數(倉位%)"] = f"{t.shares:,}股 ({t.alloc_pct:.1f}%)"
+            row_c["淨報酬(%)"] = t.net_return_pct
+            row_c["天數"] = t.hold_days
+            row_c["出場原因"] = t.exit_reason
+            rows.append(row_c)
         else:
             row = {
                 "#": idx,
                 "代碼": t.code,
                 "名稱": t.name,
+                "產業": t.sector or get_stock_sector(t.code),
                 "突破訊號日": t.signal_date,
                 "突破價/頸線": t.breakout_price,
+                "初始停損價": t.initial_stop_price,
+                "停損距離(%)": t.stop_distance_pct,
                 "防守支撐價": t.support_price,
                 "進場日": t.entry_date,
                 "進場價": t.entry_price,
@@ -792,6 +907,11 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
                 "淨報酬(含稅費%)": t.net_return_pct,
                 "出場原因": t.exit_reason,
             }
+            if has_sizing:
+                row["買進股數"] = t.shares
+                row["投入金額(TWD)"] = int(round(t.alloc_capital))
+                row["佔總淨值(%)"] = t.alloc_pct
+                row["單筆風險(%)"] = t.risk_budget_pct
             if t.w_pattern is not None:
                 row["左腳日期"] = t.w_pattern.l1_date
                 row["左腳低點"] = round(t.w_pattern.l1_low, 2)
@@ -845,8 +965,16 @@ def run_portfolio_backtest(
     benchmark_df: Optional[pd.DataFrame] = None,
     benchmark_label: str = "0050 買進持有",
     oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
+    sizing_mode: str = "risk",          # "risk" (固定風險反推整數股數) | "equal" (等權重空位分配)
+    risk_per_trade_pct: float = 1.0,    # 單筆最大承受總資金風險 (%)，建議 0.5% ~ 1.5%
+    max_position_pct: float = 25.0,     # 單檔最高佔當下總淨值上限 (%)
+    max_per_sector: int = 2,            # 同產業最多同時持倉檔數（0 = 不限制）
 ) -> Dict:
-    """多檔股票池批次回測（支援順勢突破與 W 底雙策略 + 大盤季線保護傘 + 0050 基準對照 + IS/OOS 分段）。"""
+    """
+    多檔股票池實盤級組合回測：
+    - 支援「固定風險反推股數（依進場價至初始停損價距離 + 台股稅費滑價反推整數股數）」與「等權空位」兩種資金管理模式。
+    - 支援「最多同時持倉 N 檔」、「單檔最高倉位 % 上限」與「同產業集中度上限（防半導體／金融訊號群聚重疊）」。
+    """
     all_trades: List[TradeRecord] = []
     per_stock_rows = []
     all_dates_set = set()
@@ -871,6 +999,7 @@ def run_portfolio_backtest(
         per_stock_rows.append(
             {
                 "標的": f"{res['code']} {res['name']}",
+                "產業": get_stock_sector(res["code"]),
                 "交易數": m["total_trades"],
                 "策略報酬(%)": m["total_return_pct"],
                 "買進持有(%)": m["benchmark_return_pct"],
@@ -884,6 +1013,19 @@ def run_portfolio_backtest(
     # 同一進場日若有多檔訊號，優先挑選「量比最強、箱幅最緊密」的標的，不再依股票代碼數字順序盲挑
     all_trades.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
     sorted_dates = sorted(all_dates_set)
+
+    empty_sizing_summary = {
+        "sizing_mode": sizing_mode,
+        "risk_per_trade_pct": risk_per_trade_pct,
+        "max_position_pct": max_position_pct,
+        "max_per_sector": max_per_sector,
+        "avg_exposure_pct": 0.0,
+        "avg_alloc_pct": 0.0,
+        "avg_risk_pct": 0.0,
+        "skipped_max_pos": 0,
+        "skipped_sector_cap": 0,
+        "skipped_cash": 0,
+    }
 
     if not sorted_dates:
         empty_eq = pd.DataFrame()
@@ -900,6 +1042,7 @@ def run_portfolio_backtest(
             "portfolio_metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
             "split_metrics": empty_split,
             "all_sample_split_metrics": empty_split,
+            "sizing_summary": empty_sizing_summary,
         }
 
     close_lookup: Dict[str, Dict[str, float]] = {}
@@ -912,11 +1055,22 @@ def run_portfolio_backtest(
     for tr in all_trades:
         entries_by_date.setdefault(tr.entry_date, []).append(tr)
 
+    buy_fee_rate = 0.001425 * bt_config.fee_discount
+    sell_fee_rate = 0.001425 * bt_config.fee_discount
+    slip = bt_config.slippage_pct / 100.0
+    min_order_twd = min(5_000.0, bt_config.initial_capital * 0.02)
+
     max_slots = max(1, int(max_positions))
+    sec_cap = max(0, int(max_per_sector))
     cash = bt_config.initial_capital
     active_slots: List[Dict] = []
     executed_portfolio_trades: List[TradeRecord] = []
     equity_series = np.zeros(len(sorted_dates), dtype=float)
+    exposure_series = np.zeros(len(sorted_dates), dtype=float)
+
+    skipped_max_pos = 0
+    skipped_sector_cap = 0
+    skipped_cash = 0
 
     for idx, cur_date in enumerate(sorted_dates):
         remaining_slots = []
@@ -929,21 +1083,86 @@ def run_portfolio_backtest(
                 remaining_slots.append(slot)
         active_slots = remaining_slots
 
-        if cur_date in entries_by_date and len(active_slots) < max_slots:
+        if cur_date in entries_by_date:
+            # 以開盤前已知之昨日收盤市值估算當下總淨值（零盤中未來函數）
+            prior_open_val = sum(
+                s["alloc"] * (s["last_close"] / s["trade"].entry_price if s["trade"].entry_price > 0 else 1.0)
+                for s in active_slots
+            )
+            cur_equity = max(cash + prior_open_val, 1.0)
+
             for tr in entries_by_date[cur_date]:
-                if len(active_slots) >= max_slots:
-                    break
                 if any(s["trade"].code == tr.code for s in active_slots):
                     continue
-                free_slots = max_slots - len(active_slots)
-                alloc = cash / free_slots if free_slots > 0 else 0.0
-                if alloc <= 0:
-                    break
+                if len(active_slots) >= max_slots:
+                    skipped_max_pos += 1
+                    continue
+
+                sec = tr.sector or get_stock_sector(tr.code)
+                if sec_cap > 0:
+                    same_sec_cnt = sum(1 for s in active_slots if s["sector"] == sec)
+                    if same_sec_cnt >= sec_cap:
+                        skipped_sector_cap += 1
+                        continue
+
+                tax_rate = 0.001 if is_etf(tr.code) else 0.003
+                unit_entry_cost = tr.entry_price * (1.0 + slip) * (1.0 + buy_fee_rate)
+                if unit_entry_cost <= 0:
+                    continue
+
+                stop_px = tr.initial_stop_price if tr.initial_stop_price > 0 else tr.entry_price * 0.93
+                unit_stop_proceeds = stop_px * (1.0 - slip) * (1.0 - sell_fee_rate - tax_rate)
+
+                if sizing_mode == "risk":
+                    # 單股停損距離下限保底 2.0%，防止極窄停損產生過度集中槓桿
+                    per_share_risk = max(
+                        unit_entry_cost - unit_stop_proceeds,
+                        unit_entry_cost * 0.02,
+                    )
+                    risk_budget_twd = cur_equity * (max(risk_per_trade_pct, 0.05) / 100.0)
+                    raw_shares = int(risk_budget_twd // per_share_risk)
+                    cap_twd = min(cur_equity * (max(max_position_pct, 1.0) / 100.0), cash)
+                    cap_shares = int(cap_twd // unit_entry_cost)
+                    shares = min(raw_shares, cap_shares)
+                else:
+                    free_slots = max_slots - len(active_slots)
+                    target_twd = (cash / free_slots) if free_slots > 0 else 0.0
+                    if 0 < max_position_pct < 100.0:
+                        target_twd = min(target_twd, cur_equity * (max_position_pct / 100.0), cash)
+                    shares = int(target_twd // unit_entry_cost)
+
+                if shares < 1:
+                    skipped_cash += 1
+                    continue
+
+                alloc = shares * unit_entry_cost
+                if alloc < min_order_twd or alloc > cash + 1e-6:
+                    skipped_cash += 1
+                    continue
+
+                actual_risk_twd = shares * max(0.0, unit_entry_cost - unit_stop_proceeds)
+                actual_risk_pct = round(actual_risk_twd / cur_equity * 100.0, 2)
+                actual_alloc_pct = round(alloc / cur_equity * 100.0, 1)
+
+                sized_tr = replace(
+                    tr,
+                    shares=shares,
+                    alloc_capital=round(alloc, 0),
+                    alloc_pct=actual_alloc_pct,
+                    risk_budget_pct=actual_risk_pct,
+                    sector=sec,
+                )
+
                 cash -= alloc
                 active_slots.append(
-                    {"trade": tr, "alloc": alloc, "last_close": tr.entry_price}
+                    {
+                        "trade": sized_tr,
+                        "alloc": alloc,
+                        "last_close": sized_tr.entry_price,
+                        "sector": sec,
+                    }
                 )
-                executed_portfolio_trades.append(tr)
+                executed_portfolio_trades.append(sized_tr)
 
         open_val = 0.0
         for slot in active_slots:
@@ -957,7 +1176,9 @@ def run_portfolio_backtest(
                 gross_ratio = slot["last_close"] / tr.entry_price if tr.entry_price > 0 else 1.0
                 open_val += slot["alloc"] * gross_ratio
 
-        equity_series[idx] = cash + open_val
+        tot_eq_today = cash + open_val
+        equity_series[idx] = tot_eq_today
+        exposure_series[idx] = (open_val / tot_eq_today * 100.0) if tot_eq_today > 0 else 0.0
 
     running_peak = np.maximum.accumulate(equity_series)
     dd_series = (equity_series - running_peak) / running_peak * 100.0
@@ -976,6 +1197,7 @@ def run_portfolio_backtest(
         "date": sorted_dates,
         "equity": np.round(equity_series, 0),
         "drawdown_pct": np.round(dd_series, 2),
+        "exposure_pct": np.round(exposure_series, 1),
     }
     if bm_equity_arr is not None:
         eq_cols["benchmark_equity"] = bm_equity_arr
@@ -1004,6 +1226,27 @@ def run_portfolio_backtest(
             by=["交易數", "單筆期望值(%)"], ascending=[False, False]
         ).reset_index(drop=True)
 
+    sizing_summary = {
+        "sizing_mode": sizing_mode,
+        "risk_per_trade_pct": risk_per_trade_pct,
+        "max_position_pct": max_position_pct,
+        "max_per_sector": max_per_sector,
+        "avg_exposure_pct": round(float(np.mean(exposure_series)), 1) if len(exposure_series) > 0 else 0.0,
+        "avg_alloc_pct": (
+            round(float(np.mean([t.alloc_pct for t in executed_portfolio_trades])), 1)
+            if executed_portfolio_trades
+            else 0.0
+        ),
+        "avg_risk_pct": (
+            round(float(np.mean([t.risk_budget_pct for t in executed_portfolio_trades])), 2)
+            if executed_portfolio_trades
+            else 0.0
+        ),
+        "skipped_max_pos": skipped_max_pos,
+        "skipped_sector_cap": skipped_sector_cap,
+        "skipped_cash": skipped_cash,
+    }
+
     return {
         "all_trades": all_trades,
         "portfolio_trades": executed_portfolio_trades,
@@ -1014,4 +1257,5 @@ def run_portfolio_backtest(
         "portfolio_metrics": portfolio_metrics,
         "split_metrics": split_metrics,
         "all_sample_split_metrics": all_sample_split_metrics,
+        "sizing_summary": sizing_summary,
     }

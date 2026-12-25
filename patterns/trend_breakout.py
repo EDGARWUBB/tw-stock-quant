@@ -52,13 +52,35 @@ class TrendSignal:
     lookback_start_date: str
     box_height_pct: float = 0.0
     avg_lots_20d: float = 0.0
+    atr_at_signal: float = 0.0
     status: str = "triggered"              # "triggered" | "near_breakout"
+
+
+def compute_causal_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """計算無未來函數（Causal）的真實波動幅度均值 ATR（僅使用截至當根收盤為止的歷史價格）。"""
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    prev_closes = np.roll(closes, 1)
+    prev_closes[0] = closes[0]
+
+    tr = np.maximum(
+        highs - lows,
+        np.maximum(np.abs(highs - prev_closes), np.abs(lows - prev_closes)),
+    )
+    atr_p = max(2, int(period))
+    return pd.Series(tr, index=df.index).rolling(
+        window=atr_p, min_periods=min(5, atr_p)
+    ).mean()
 
 
 def compute_trend_indicators(
     df: pd.DataFrame, config: TrendBreakoutConfig
 ) -> pd.DataFrame:
-    """計算純向後看（Causal）的唐奇安通道、均線與 20 日流動性指標。"""
+    """計算純向後看（Causal）的唐奇安通道、均線、ATR14 與 20 日流動性指標。"""
     out = df.copy()
     n_in = max(5, int(config.entry_lookback))
     m_out = max(3, int(config.exit_lookback))
@@ -69,6 +91,7 @@ def compute_trend_indicators(
     out["exit_channel"] = out["low"].shift(1).rolling(window=m_out, min_periods=m_out).min()
     out["ma20"] = out["close"].rolling(window=20, min_periods=20).mean()
     out["ma_trend"] = out["close"].rolling(window=ma_p, min_periods=ma_p).mean()
+    out["atr14"] = compute_causal_atr(out, period=14)
     # shift(1) 比較「截至昨日為止的過去 20 日均量」，避免突破當日爆量把自己稀釋
     out["vol_ma"] = (
         out["volume"]
@@ -146,6 +169,7 @@ def detect_trend_breakouts(
     defense = ind["exit_channel"].to_numpy(dtype=float)
     ma20 = ind["ma20"].to_numpy(dtype=float)
     ma_trend = ind["ma_trend"].to_numpy(dtype=float)
+    atr14 = ind["atr14"].to_numpy(dtype=float)
     vol_ma = ind["vol_ma"].to_numpy(dtype=float)
     vol_ma20 = ind["vol_ma20"].to_numpy(dtype=float)
     turnover_ma20 = ind["turnover_ma20"].to_numpy(dtype=float)
@@ -200,6 +224,7 @@ def detect_trend_breakouts(
             continue
 
         lots_now = round(float(vol_ma20[t]) / 1000.0, 0) if not np.isnan(vol_ma20[t]) else 0.0
+        atr_now = round(float(atr14[t]), 4) if not np.isnan(atr14[t]) else 0.0
         triggered.append(
             TrendSignal(
                 signal_idx=t,
@@ -214,6 +239,7 @@ def detect_trend_breakouts(
                 lookback_start_date=str(dates[start_idx]),
                 box_height_pct=round(box_h_pct, 1),
                 avg_lots_20d=lots_now,
+                atr_at_signal=atr_now,
                 status="triggered",
             )
         )

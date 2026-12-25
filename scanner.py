@@ -6,7 +6,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from patterns.trend_breakout import TrendBreakoutConfig, detect_trend_breakouts
+from patterns.trend_breakout import (
+    TrendBreakoutConfig,
+    compute_causal_atr,
+    detect_trend_breakouts,
+)
 from patterns.w_bottom import WBottomConfig, detect_w_bottoms
 from stock_universe import get_stock_name, normalize_code
 
@@ -19,9 +23,14 @@ def scan_daily_signals(
     recent_breakout_bars: int = 3,
     watch_distance_pct: float = 4.0,
     stop_loss_pct: float = 7.0,
+    use_pct_stop: bool = False,
+    use_atr_stop: bool = True,
+    atr_stop_multiplier: float = 2.0,
     use_box_reentry_stop: bool = True,
-    box_reentry_stop_pct: float = 2.5,
+    box_reentry_stop_pct: float = 5.0,
     target_multiplier: float = 1.2,
+    risk_per_trade_pct: float = 1.0,
+    account_capital: float = 1_000_000.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股）。"""
     t_cfg = trend_config or TrendBreakoutConfig()
@@ -49,13 +58,33 @@ def scan_daily_signals(
                     break
 
             if matched_sig is not None:
-                pct_stop_price = last_close * (1.0 - stop_loss_pct / 100.0)
+                atr_s = compute_causal_atr(df, period=14)
+                atr_now = (
+                    float(atr_s.iloc[last_idx])
+                    if (not atr_s.empty and not pd.isna(atr_s.iloc[last_idx]) and float(atr_s.iloc[last_idx]) > 0)
+                    else last_close * 0.03
+                )
+                stop_cands = [matched_sig.defense_low]
                 box_fail_price = (
                     matched_sig.breakout_level * (1.0 - box_reentry_stop_pct / 100.0)
                     if use_box_reentry_stop
                     else 0.0
                 )
-                suggested_stop = max(matched_sig.defense_low, pct_stop_price, box_fail_price)
+                if use_box_reentry_stop and 0 < box_fail_price < last_close:
+                    stop_cands.append(box_fail_price)
+                if use_atr_stop:
+                    atr_stop_px = last_close - atr_stop_multiplier * atr_now
+                    if 0 < atr_stop_px < last_close:
+                        stop_cands.append(atr_stop_px)
+                if use_pct_stop:
+                    pct_stop_price = last_close * (1.0 - stop_loss_pct / 100.0)
+                    if 0 < pct_stop_price < last_close:
+                        stop_cands.append(pct_stop_price)
+
+                suggested_stop = max(stop_cands) if stop_cands else last_close * 0.93
+                per_share_risk = max(last_close - suggested_stop, last_close * 0.02)
+                rec_shares = int((account_capital * (risk_per_trade_pct / 100.0)) // per_share_risk)
+
                 row_item = {
                     "代碼": code,
                     "名稱": name,
@@ -70,6 +99,7 @@ def scan_daily_signals(
                     row_item["假突破停損價"] = round(box_fail_price, 2)
                 row_item[f"{t_cfg.exit_lookback}日防守價"] = round(matched_sig.defense_low, 2)
                 row_item["參考停損價"] = round(suggested_stop, 2)
+                row_item[f"建議股數({risk_per_trade_pct:g}%風險)"] = rec_shares
                 breakout_rows.append(row_item)
                 signal_lookup[f"A:{code}"] = matched_sig
                 continue
