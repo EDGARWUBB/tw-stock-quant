@@ -1131,3 +1131,130 @@ def render_equity_chart(
         oos_split_date=oos_split_date,
     )
     components.html(html_str, height=chart_height + 64, scrolling=False)
+
+
+def _fmt_axis_val(v: float) -> str:
+    if abs(v - round(v)) < 1e-6:
+        return str(int(round(v)))
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def build_parameter_heatmap_html(
+    heatmap_res: Dict[str, Any],
+    segment: str = "oos",  # "oos" | "is" | "full"
+) -> str:
+    """
+    建構手機與桌機皆免捲動、零 iframe 裁切的 5x5 二維參數穩健度熱力圖 HTML 卡片：
+    - 每格同時顯示「賺賠比 PF」與「區間報酬% · 筆數」。
+    - 目前套用中的參數格以紫色實線外框與「★ 目前」徽章醒目標示。
+    """
+    grid = heatmap_res.get("grid", [])
+    if not grid:
+        return ""
+
+    row_label = html.escape(str(heatmap_res.get("row_label", "列參數")))
+    col_label = html.escape(str(heatmap_res.get("col_label", "欄參數")))
+    row_vals = heatmap_res.get("row_vals", [])
+    col_vals = heatmap_res.get("col_vals", [])
+    seg_key = segment if segment in ("oos", "is", "full") else "oos"
+
+    seg_title_map = {
+        "oos": f"🔬 樣本外 OOS ({heatmap_res.get('oos_split_date', '2025-01-01')}~)",
+        "is": f"🧪 樣本內 IS (~{heatmap_res.get('oos_split_date', '2025-01-01')})",
+        "full": "📊 全區間合計",
+    }
+    seg_title = html.escape(seg_title_map[seg_key])
+
+    def _cell_colors(pf: float, ret: float, n_tr: int) -> Tuple[str, str, str]:
+        if n_tr <= 0:
+            return "rgba(148, 163, 184, 0.12)", "#64748b", "rgba(148, 163, 184, 0.25)"
+        if pf < 1.0 or ret < 0:
+            return "rgba(239, 68, 68, 0.14)", "#b91c1c", "rgba(239, 68, 68, 0.30)"
+        if pf < 1.3:
+            return "rgba(245, 158, 11, 0.16)", "#92400e", "rgba(245, 158, 11, 0.34)"
+        if pf < 2.0:
+            return "rgba(16, 185, 129, 0.15)", "#065f46", "rgba(16, 185, 129, 0.34)"
+        if pf < 3.0:
+            return "rgba(16, 185, 129, 0.25)", "#064e3b", "rgba(16, 185, 129, 0.45)"
+        return "rgba(5, 150, 105, 0.34)", "#022c22", "rgba(5, 150, 105, 0.55)"
+
+    th_cols = "".join(
+        f'<th style="padding:5px 3px;font-size:0.73rem;color:#334155;text-align:center;font-weight:700;">{_fmt_axis_val(float(cv))}</th>'
+        for cv in col_vals
+    )
+
+    body_rows = []
+    for r_idx, row_cells in enumerate(grid):
+        rv_str = _fmt_axis_val(float(row_vals[r_idx])) if r_idx < len(row_vals) else str(r_idx)
+        tds = [
+            f'<td style="padding:5px 4px;font-size:0.73rem;font-weight:700;color:#334155;text-align:right;white-space:nowrap;">{rv_str}</td>'
+        ]
+        for cell in row_cells:
+            m = cell.get(seg_key, {})
+            n_tr = int(m.get("total_trades", 0))
+            pf = float(m.get("profit_factor", 0.0))
+            ret = float(m.get("total_return_pct", 0.0))
+            is_act = bool(cell.get("is_active", False))
+
+            bg, fg, bdr = _cell_colors(pf, ret, n_tr)
+            border_css = "2.2px solid #4f46e5" if is_act else f"1px solid {bdr}"
+            shadow_css = "0 0 0 2px rgba(79,70,229,0.18)" if is_act else "none"
+            star_badge = (
+                '<span style="font-size:0.62rem;background:#4f46e5;color:#fff;border-radius:4px;padding:0 4px;margin-left:2px;vertical-align:middle;">★目前</span>'
+                if is_act
+                else ""
+            )
+            pf_txt = f"PF {min(pf, 99.9):.2f}" if n_tr > 0 else "無交易"
+            sub_txt = f"{ret:+.0f}% · {n_tr}筆" if n_tr > 0 else "0筆"
+
+            tds.append(
+                f'<td style="padding:3px;">'
+                f'<div style="background:{bg};color:{fg};border:{border_css};box-shadow:{shadow_css};'
+                f'border-radius:7px;padding:5px 3px;text-align:center;line-height:1.25;">'
+                f'<div style="font-size:0.78rem;font-weight:800;white-space:nowrap;">{pf_txt}{star_badge}</div>'
+                f'<div style="font-size:0.66rem;opacity:0.86;white-space:nowrap;">{sub_txt}</div>'
+                f"</div></td>"
+            )
+        body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+    diag = heatmap_res.get("diagnosis", {})
+    status = diag.get("status", "moderate")
+    nb_p = diag.get("neighbor_pass", 0)
+    nb_t = diag.get("neighbor_total", 0)
+    gr_p = diag.get("grid_pass", 0)
+    gr_t = diag.get("grid_total", 25)
+
+    if status == "plateau":
+        diag_bg, diag_bdr, diag_txt = (
+            "rgba(16, 185, 129, 0.10)",
+            "#10b981",
+            f"🟢 <b>穩健參數高原</b>：目前參數與緊鄰九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），並非單點挑出來的過擬合孤峰。",
+        )
+    elif status == "moderate":
+        diag_bg, diag_bdr, diag_txt = (
+            "rgba(245, 158, 11, 0.10)",
+            "#f59e0b",
+            f"🟡 <b>中度參數敏感區</b>：周邊九宮格有 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），部分鄰近方向有衰退，調整時請留意紅黃格邊界。",
+        )
+    else:
+        diag_bg, diag_bdr, diag_txt = (
+            "rgba(239, 68, 68, 0.10)",
+            "#ef4444",
+            f"🔴 <b>孤峰過擬合警告</b>：周邊九宮格僅 <b>{nb_p}/{nb_t} 組</b>樣本外 PF ≥ 1.3（全網格 <b>{gr_p}/{gr_t} 組</b>達標），鄰近參數一旦微調即明顯轉弱，實盤不宜重倉依賴此組參數！",
+        )
+
+    return (
+        f'<div style="border:1px solid rgba(128,128,128,0.2);border-radius:11px;padding:9px 10px;margin:6px 0;background:rgba(128,128,128,0.03);">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;margin-bottom:4px;">'
+        f'<div style="font-size:0.83rem;font-weight:700;">🗺️ 鄰近參數穩健度熱力圖 — {seg_title}</div>'
+        f'<div style="font-size:0.70rem;opacity:0.75;">列：{row_label} ｜ 欄：{col_label}</div>'
+        f"</div>"
+        f'<div style="overflow-x:auto;">'
+        f'<table style="width:100%;border-collapse:collapse;table-layout:fixed;min-width:340px;">'
+        f'<thead><tr><th style="width:54px;padding:4px;font-size:0.68rem;color:#64748b;text-align:right;">列\\欄</th>{th_cols}</tr></thead>'
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        f"</table></div>"
+        f'<div style="margin-top:6px;background:{diag_bg};border-left:3px solid {diag_bdr};border-radius:6px;padding:6px 9px;font-size:0.76rem;line-height:1.45;">'
+        f"{diag_txt}</div>"
+        f"</div>"
+    )

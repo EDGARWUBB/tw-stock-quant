@@ -16,10 +16,11 @@ from backtester import (
     BacktestConfig,
     TradeRecord,
     compute_period_split_metrics,
+    run_parameter_heatmap,
     run_portfolio_backtest,
     simulate_stock_trades,
 )
-from charts import build_equity_html, build_kline_html
+from charts import build_equity_html, build_kline_html, build_parameter_heatmap_html
 from data_loader import batch_load_stock_data, load_stock_data
 from line_bot_notify import (
     BOX_REENTRY_STOP_PCT,
@@ -610,6 +611,98 @@ def test_p1_simplified_exits_and_risk_sizing():
     assert port_sec["sizing_summary"]["skipped_sector_cap"] == 1
 
 
+def test_p2_atr_box_rs_vol_contraction_and_heatmap():
+    """驗證 P2 核心升級：ATR 波動正規化箱高（自動區分高/低波動股）、箱內量縮濾網、RS60 相對大盤強弱與 5x5 熱力圖。"""
+    d0 = dt.date(2025, 1, 1)
+
+    # 1. 高波動強勢股：日振幅約 4.5 元 (ATR14 ~ 4.5)，20 日箱型 85 ~ 100 (箱高 15 元 = +17.6% > 15%，但僅 3.33x ATR <= 6.5*sqrt(20/40)=4.60x ATR)
+    hi_vol_rows = []
+    for i in range(80):
+        if i < 50:
+            c = 80.0 + i * 0.35  # 60日漲幅由 ~80 漲到 >101 (+26%)
+            h, l_px = c + 2.25, c - 2.25
+            vol = 2_200_000.0
+        elif i < 70:
+            # 20日真橫盤箱型 85 ~ 100，且箱內均量縮至 1,600,000 (20d/60d < 1.0 量縮沉澱)
+            c = 95.0 if i % 2 == 0 else 92.0
+            h = 100.0 if i in (52, 61) else 97.5
+            l_px = 85.0 if i in (55, 64) else 90.5
+            vol = 1_600_000.0
+        elif i == 70:
+            c, h, l_px = 102.0, 103.0, 99.0  # 帶量突破箱頂 100
+            vol = 3_600_000.0
+        else:
+            c, h, l_px = 104.0, 106.0, 102.0
+            vol = 2_000_000.0
+        hi_vol_rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": c,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": vol,
+            }
+        )
+    df_hi_vol = pd.DataFrame(hi_vol_rows)
+
+    # 舊固定 15% 箱高會誤殺這檔高波動健康整理股 (+17.6% > 15%)
+    tc_fixed_15 = TrendBreakoutConfig(
+        entry_lookback=20, box_height_mode="pct", max_box_height_pct=15.0, vol_multiplier=1.5
+    )
+    sigs_fixed, _ = detect_trend_breakouts(df_hi_vol, tc_fixed_15)
+    assert len(sigs_fixed) == 0, "固定 15% 會擋掉箱幅 17.6% 的高波動股"
+
+    # P2 改用 ATR 正規化 (max_box_atr=6.5 -> 20日等效 4.60x ATR)，3.33x ATR 順利通過！
+    tc_atr = TrendBreakoutConfig(
+        entry_lookback=20,
+        box_height_mode="atr",
+        max_box_atr=6.5,
+        vol_multiplier=1.5,
+        use_vol_contraction=True,
+        max_vol_contraction_ratio=1.15,
+        use_rs_filter=True,
+        min_rs_60d_pct=0.0,
+    )
+    brk_date = (d0 + dt.timedelta(days=70)).isoformat()
+    # 當大盤同期漲 +10%，個股漲 ~+27% -> RS60 約 +17% >= 0% 通過！
+    sigs_atr_ok, _ = detect_trend_breakouts(df_hi_vol, tc_atr, market_ret60_map={brk_date: 10.0})
+    assert len(sigs_atr_ok) == 1
+    assert 0 < sigs_atr_ok[0].box_height_atr <= 4.6
+    assert sigs_atr_ok[0].box_vol_ratio_20_60 < 1.0
+    assert sigs_atr_ok[0].rs_60d_pct > 10.0
+
+    # 若大盤同期暴漲 +45%（個股落後大盤 RS60 < 0%），則 RS 濾網必須精準淘汰！
+    sigs_rs_fail, _ = detect_trend_breakouts(df_hi_vol, tc_atr, market_ret60_map={brk_date: 45.0})
+    assert len(sigs_rs_fail) == 0, "落後大盤的弱勢股應被 RS60 >= 0% 濾網剔除"
+
+    # 若箱內 20 日均量失控放大為前段 2.5 倍（箱內未量縮），則箱內量縮濾網必須剔除！
+    df_noisy_vol = df_hi_vol.copy()
+    df_noisy_vol.loc[50:69, "volume"] = 6_000_000.0
+    df_noisy_vol.loc[70, "volume"] = 12_000_000.0
+    sigs_vol_fail, _ = detect_trend_breakouts(df_noisy_vol, tc_atr, market_ret60_map={brk_date: 10.0})
+    assert len(sigs_vol_fail) == 0, "箱內連續爆量失控標的應被箱內量縮濾網剔除"
+
+    # 2. 驗證 5x5 二維參數穩健度熱力圖引擎與 HTML 渲染
+    hm = run_parameter_heatmap(
+        {"2330": df_hi_vol},
+        WBottomConfig(),
+        BacktestConfig(strategy_type="trend"),
+        trend_config=tc_atr,
+        axis_preset="entry_x_exit",
+        max_positions=3,
+        market_ret60_map={brk_date: 10.0},
+        oos_split_date=(d0 + dt.timedelta(days=40)).isoformat(),
+    )
+    assert len(hm["grid"]) == 5 and all(len(r) == 5 for r in hm["grid"])
+    active_cells = [c for r in hm["grid"] for c in r if c["is_active"]]
+    assert len(active_cells) == 1
+    assert hm["diagnosis"]["status"] in ("plateau", "moderate", "isolated_peak")
+
+    hm_html = build_parameter_heatmap_html(hm, segment="oos")
+    assert "鄰近參數穩健度熱力圖" in hm_html and "★目前" in hm_html
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
@@ -619,6 +712,8 @@ if __name__ == "__main__":
     print("[PASS] P0 買進持有/0050 對照、IS/OOS 複利與獨立回撤守恆測試通過")
     test_p1_simplified_exits_and_risk_sizing()
     print("[PASS] P1 簡化出場、ATR吊燈停利、固定風險反推整數股數與同產業上限測試通過")
+    test_p2_atr_box_rs_vol_contraction_and_heatmap()
+    print("[PASS] P2 ATR箱高正規化、箱內量縮、RS60相對強弱與 5x5 參數穩健度熱力圖測試通過")
     test_full_market_universe_and_batch_loader()
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
     test_line_bot_notify_formatting_and_config()

@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -94,13 +94,17 @@ class TradeRecord:
     def priority_score(self) -> float:
         """
         同日多檔訊號競爭有限倉位時的優先度評分（越高越優先進場）：
-        - 箱型突破：優先選「突破量比大」且「箱型壓縮最緊密（箱幅小）」的強勢股。
+        - 箱型突破：優先選「突破量比大」、「箱型波動壓縮最緊（ATR / %）」且「相對大盤 RS60 領先」的強勢領頭股。
         - W 底突破：優先選「突破量比大」且「雙腳對稱度高」的標的。
         """
         if self.trend_signal is not None:
             vol_r = float(self.trend_signal.vol_ratio or 1.0)
-            tight_bonus = max(0.0, (25.0 - float(self.trend_signal.box_height_pct)) * 0.08)
-            return vol_r + tight_bonus
+            if self.trend_signal.box_height_atr > 0:
+                tight_bonus = max(0.0, (9.0 - float(self.trend_signal.box_height_atr)) * 0.22)
+            else:
+                tight_bonus = max(0.0, (25.0 - float(self.trend_signal.box_height_pct)) * 0.08)
+            rs_bonus = max(-0.5, min(1.5, float(self.trend_signal.rs_60d_pct) * 0.03))
+            return vol_r + tight_bonus + rs_bonus
         if self.w_pattern is not None:
             vol_r = float(self.w_pattern.breakout_vol_ratio or 1.0)
             sym_bonus = max(0.0, (8.0 - abs(float(self.w_pattern.foot_diff_pct))) * 0.1)
@@ -408,6 +412,9 @@ def simulate_stock_trades(
     trend_config: Optional[TrendBreakoutConfig] = None,
     market_bull_map: Optional[Dict[str, bool]] = None,
     oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
+    market_ret60_map: Optional[Dict[str, float]] = None,
+    compute_equity: bool = True,
+    precomputed_base_ind: Optional[pd.DataFrame] = None,
 ) -> Dict:
     """對單一檔台股執行指定純做多策略（順勢突破 或 W底突破）回測。"""
     clean_code = normalize_code(code)
@@ -463,10 +470,15 @@ def simulate_stock_trades(
     sector_name = get_stock_sector(clean_code)
 
     if bt_config.strategy_type == "trend":
-        ind_df = compute_trend_indicators(df, t_cfg)
+        ind_df = compute_trend_indicators(df, t_cfg, base_ind=precomputed_base_ind)
         exit_channel_arr = ind_df["exit_channel"].to_numpy(dtype=float)
         atr_arr = ind_df["atr14"].to_numpy(dtype=float)
-        triggered_trend, near_trend = detect_trend_breakouts(df, t_cfg)
+        triggered_trend, near_trend = detect_trend_breakouts(
+            df,
+            t_cfg,
+            market_ret60_map=market_ret60_map,
+            precomputed_ind=ind_df,
+        )
 
         for sig in triggered_trend:
             sig_idx = sig.signal_idx
@@ -793,6 +805,27 @@ def simulate_stock_trades(
                 )
             )
 
+    if not compute_equity:
+        empty_eq = pd.DataFrame()
+        return {
+            "code": clean_code,
+            "name": name,
+            "strategy_type": bt_config.strategy_type,
+            "trades": trades,
+            "patterns": triggered_w,
+            "forming_patterns": forming_w,
+            "trend_signals": triggered_trend,
+            "near_trend_signal": near_trend,
+            "indicator_df": ind_df,
+            "pending_latest_signals": pending_latest_signals,
+            "skipped_limit_up": skipped_limit_up,
+            "skipped_chase": skipped_chase,
+            "skipped_bear_market": skipped_bear_market,
+            "equity_df": empty_eq,
+            "metrics": {},
+            "split_metrics": {},
+        }
+
     # 計算逐日淨值與回撤曲線
     equity = np.full(n, bt_config.initial_capital, dtype=float)
     cash = bt_config.initial_capital
@@ -969,6 +1002,11 @@ def run_portfolio_backtest(
     risk_per_trade_pct: float = 1.0,    # 單筆最大承受總資金風險 (%)，建議 0.5% ~ 1.5%
     max_position_pct: float = 25.0,     # 單檔最高佔當下總淨值上限 (%)
     max_per_sector: int = 2,            # 同產業最多同時持倉檔數（0 = 不限制）
+    market_ret60_map: Optional[Dict[str, float]] = None,
+    include_per_stock_table: bool = True,
+    precomputed_base_map: Optional[Dict[str, pd.DataFrame]] = None,
+    precomputed_close_lookup: Optional[Dict[str, Dict[str, float]]] = None,
+    precomputed_sorted_dates: Optional[List[str]] = None,
 ) -> Dict:
     """
     多檔股票池實盤級組合回測：
@@ -990,29 +1028,38 @@ def run_portfolio_backtest(
             trend_config=trend_config,
             market_bull_map=market_bull_map,
             oos_split_date=oos_split_date,
+            market_ret60_map=market_ret60_map,
+            compute_equity=include_per_stock_table,
+            precomputed_base_ind=(
+                precomputed_base_map.get(code) if precomputed_base_map is not None else None
+            ),
         )
         st_trades: List[TradeRecord] = res["trades"]
         all_trades.extend(st_trades)
-        all_dates_set.update(df["date"].astype(str).tolist())
+        if precomputed_sorted_dates is None:
+            all_dates_set.update(df["date"].astype(str).tolist())
 
-        m = res["metrics"]
-        per_stock_rows.append(
-            {
-                "標的": f"{res['code']} {res['name']}",
-                "產業": get_stock_sector(res["code"]),
-                "交易數": m["total_trades"],
-                "策略報酬(%)": m["total_return_pct"],
-                "買進持有(%)": m["benchmark_return_pct"],
-                "勝率(%)": m["win_rate_pct"],
-                "單筆期望值(%)": m["expectancy_pct"],
-                "賺賠比": m["profit_factor"],
-                "均持天數": m["avg_hold_days"],
-            }
-        )
+        if include_per_stock_table:
+            m = res["metrics"]
+            per_stock_rows.append(
+                {
+                    "標的": f"{res['code']} {res['name']}",
+                    "產業": get_stock_sector(res["code"]),
+                    "交易數": m["total_trades"],
+                    "策略報酬(%)": m["total_return_pct"],
+                    "買進持有(%)": m["benchmark_return_pct"],
+                    "勝率(%)": m["win_rate_pct"],
+                    "單筆期望值(%)": m["expectancy_pct"],
+                    "賺賠比": m["profit_factor"],
+                    "均持天數": m["avg_hold_days"],
+                }
+            )
 
     # 同一進場日若有多檔訊號，優先挑選「量比最強、箱幅最緊密」的標的，不再依股票代碼數字順序盲挑
     all_trades.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
-    sorted_dates = sorted(all_dates_set)
+    sorted_dates = (
+        precomputed_sorted_dates if precomputed_sorted_dates is not None else sorted(all_dates_set)
+    )
 
     empty_sizing_summary = {
         "sizing_mode": sizing_mode,
@@ -1045,11 +1092,14 @@ def run_portfolio_backtest(
             "sizing_summary": empty_sizing_summary,
         }
 
-    close_lookup: Dict[str, Dict[str, float]] = {}
-    for code, df in stock_dfs.items():
-        if df is not None and not df.empty:
-            c_clean = normalize_code(code)
-            close_lookup[c_clean] = dict(zip(df["date"].astype(str), df["close"].astype(float)))
+    if precomputed_close_lookup is not None:
+        close_lookup = precomputed_close_lookup
+    else:
+        close_lookup = {}
+        for code, df in stock_dfs.items():
+            if df is not None and not df.empty:
+                c_clean = normalize_code(code)
+                close_lookup[c_clean] = dict(zip(df["date"].astype(str), df["close"].astype(float)))
 
     entries_by_date: Dict[str, List[TradeRecord]] = {}
     for tr in all_trades:
@@ -1258,4 +1308,251 @@ def run_portfolio_backtest(
         "split_metrics": split_metrics,
         "all_sample_split_metrics": all_sample_split_metrics,
         "sizing_summary": sizing_summary,
+    }
+
+
+def _build_5pt_grid(
+    center: float,
+    step: float,
+    lo: float,
+    hi: float,
+    is_int: bool = False,
+) -> List[float]:
+    """以當前參數 center 為中心產生 5 個嚴格遞增且不重複的鄰近刻度，確保當前參數必定在網格中。"""
+    c = max(lo, min(hi, float(center)))
+    start = c - 2.0 * step
+    if start < lo:
+        start = lo
+    if start + 4.0 * step > hi:
+        start = max(lo, hi - 4.0 * step)
+
+    pts = [start + i * step for i in range(5)]
+    nearest_idx = int(np.argmin([abs(p - c) for p in pts]))
+    pts[nearest_idx] = c
+
+    if is_int:
+        c_int = int(round(c))
+        step_i = max(1, int(round(step)))
+        uniq = sorted({int(round(p)) for p in pts} | {c_int})
+        cur_r = uniq[-1] + step_i
+        while len(uniq) < 5 and cur_r <= int(round(hi)):
+            uniq.append(cur_r)
+            cur_r += step_i
+        cur_l = uniq[0] - step_i
+        while len(uniq) < 5 and cur_l >= int(round(lo)):
+            uniq.insert(0, cur_l)
+            cur_l -= step_i
+        return [float(x) for x in uniq[:5]]
+
+    c_r = round(c, 2)
+    uniq_f = sorted({round(p, 2) for p in pts} | {c_r})
+    return uniq_f[:5]
+
+
+def run_parameter_heatmap(
+    stock_dfs: Dict[str, pd.DataFrame],
+    w_config: WBottomConfig,
+    bt_config: BacktestConfig,
+    trend_config: Optional[TrendBreakoutConfig] = None,
+    axis_preset: str = "entry_x_exit",  # "entry_x_exit" | "box_x_vol" | "w_depth_x_target"
+    max_positions: int = 5,
+    market_bull_map: Optional[Dict[str, bool]] = None,
+    market_ret60_map: Optional[Dict[str, float]] = None,
+    benchmark_df: Optional[pd.DataFrame] = None,
+    oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
+    sizing_mode: str = "risk",
+    risk_per_trade_pct: float = 1.0,
+    max_position_pct: float = 25.0,
+    max_per_sector: int = 2,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    計算 5x5 二維鄰近參數穩健度熱力圖（預設檢驗樣本外 OOS 是否為穩健高原或單點過擬合孤峰）。
+    所有網格皆以完全相同的組合風險倉位與產業上限口徑回測。
+    """
+    t_base = trend_config or TrendBreakoutConfig()
+
+    if bt_config.strategy_type == "w_bottom" or axis_preset == "w_depth_x_target":
+        eff_preset = "w_depth_x_target"
+        row_label = "頸線最小深度 (%)"
+        row_vals = _build_5pt_grid(w_config.min_depth_pct, 2.0, 4.0, 20.0, is_int=False)
+        active_r_val = round(float(w_config.min_depth_pct), 2)
+        col_label = "等幅停利倍數 (x)"
+        col_vals = _build_5pt_grid(bt_config.target_multiplier, 0.25, 0.8, 2.5, is_int=False)
+        active_c_val = round(float(bt_config.target_multiplier), 2)
+    elif axis_preset == "box_x_vol":
+        eff_preset = "box_x_vol"
+        if t_base.box_height_mode == "atr":
+            row_label = "箱高上限 (×ATR14)"
+            row_vals = _build_5pt_grid(t_base.max_box_atr, 0.75, 4.0, 11.0, is_int=False)
+            active_r_val = round(float(t_base.max_box_atr), 2)
+        else:
+            row_label = "箱型最大振幅 (%)"
+            row_vals = _build_5pt_grid(t_base.max_box_height_pct, 3.0, 8.0, 35.0, is_int=False)
+            active_r_val = round(float(t_base.max_box_height_pct), 2)
+        col_label = "突破量能倍數 (x)"
+        col_vals = _build_5pt_grid(t_base.vol_multiplier, 0.25, 1.0, 3.0, is_int=False)
+        active_c_val = round(float(t_base.vol_multiplier), 2)
+    else:
+        eff_preset = "entry_x_exit"
+        row_label = "箱型整理天數 (日)"
+        row_vals = _build_5pt_grid(t_base.entry_lookback, 10.0, 10.0, 70.0, is_int=True)
+        active_r_val = float(int(t_base.entry_lookback))
+        if bt_config.main_exit_mode == "atr_trail":
+            col_label = "ATR 吊燈停利 (×ATR)"
+            col_vals = _build_5pt_grid(bt_config.atr_trail_multiplier, 0.5, 2.0, 5.0, is_int=False)
+            active_c_val = round(float(bt_config.atr_trail_multiplier), 2)
+        else:
+            col_label = "跌破通道出場 (日)"
+            col_vals = _build_5pt_grid(t_base.exit_lookback, 5.0, 5.0, 35.0, is_int=True)
+            active_c_val = float(int(t_base.exit_lookback))
+
+    active_r_idx = int(np.argmin([abs(v - active_r_val) for v in row_vals]))
+    active_c_idx = int(np.argmin([abs(v - active_c_val) for v in col_vals]))
+
+    # 預先計算一次全池共用基礎指標 (ATR14、均線、均量、RS60) 與收盤價快取，避免 25 次重複滾動計算
+    shared_base_map: Optional[Dict[str, pd.DataFrame]] = None
+    if bt_config.strategy_type == "trend" and eff_preset != "w_depth_x_target":
+        shared_base_map = {
+            code: compute_trend_indicators(df, t_base)
+            for code, df in stock_dfs.items()
+            if df is not None and not df.empty
+        }
+
+    shared_close_lookup: Dict[str, Dict[str, float]] = {}
+    shared_dates_set = set()
+    for code, df in stock_dfs.items():
+        if df is not None and not df.empty:
+            c_clean = normalize_code(code)
+            d_list = df["date"].astype(str).tolist()
+            shared_dates_set.update(d_list)
+            shared_close_lookup[c_clean] = dict(zip(d_list, df["close"].astype(float)))
+    shared_sorted_dates = sorted(shared_dates_set)
+
+    total_runs = len(row_vals) * len(col_vals)
+    done = 0
+    grid: List[List[Dict[str, Any]]] = []
+
+    for r_idx, r_val in enumerate(row_vals):
+        row_cells: List[Dict[str, Any]] = []
+        for c_idx, c_val in enumerate(col_vals):
+            done += 1
+            if progress_callback:
+                progress_callback(
+                    done / max(1, total_runs),
+                    f"計算鄰近參數網格 ({done}/{total_runs})...",
+                )
+
+            w_sub = w_config
+            t_sub = t_base
+            bt_sub = bt_config
+
+            if eff_preset == "w_depth_x_target":
+                w_sub = replace(w_config, min_depth_pct=float(r_val))
+                bt_sub = replace(bt_config, use_target_tp=True, target_multiplier=float(c_val))
+            elif eff_preset == "box_x_vol":
+                v_mult = float(c_val)
+                if t_base.box_height_mode == "atr":
+                    t_sub = replace(
+                        t_base,
+                        max_box_atr=float(r_val),
+                        vol_multiplier=v_mult,
+                        use_vol_filter=(v_mult > 1.0),
+                    )
+                else:
+                    t_sub = replace(
+                        t_base,
+                        max_box_height_pct=float(r_val),
+                        vol_multiplier=v_mult,
+                        use_vol_filter=(v_mult > 1.0),
+                    )
+            else:
+                if bt_config.main_exit_mode == "atr_trail":
+                    t_sub = replace(t_base, entry_lookback=int(round(r_val)))
+                    bt_sub = replace(bt_config, atr_trail_multiplier=float(c_val))
+                else:
+                    t_sub = replace(
+                        t_base,
+                        entry_lookback=int(round(r_val)),
+                        exit_lookback=int(round(c_val)),
+                    )
+
+            sub_res = run_portfolio_backtest(
+                stock_dfs,
+                w_sub,
+                bt_sub,
+                trend_config=t_sub,
+                max_positions=max_positions,
+                market_bull_map=market_bull_map,
+                benchmark_df=benchmark_df,
+                oos_split_date=oos_split_date,
+                sizing_mode=sizing_mode,
+                risk_per_trade_pct=risk_per_trade_pct,
+                max_position_pct=max_position_pct,
+                max_per_sector=max_per_sector,
+                market_ret60_map=market_ret60_map,
+                include_per_stock_table=False,
+                precomputed_base_map=shared_base_map,
+                precomputed_close_lookup=shared_close_lookup,
+                precomputed_sorted_dates=shared_sorted_dates,
+            )
+            sp = sub_res["split_metrics"]
+            row_cells.append(
+                {
+                    "r_idx": r_idx,
+                    "c_idx": c_idx,
+                    "r_val": r_val,
+                    "c_val": c_val,
+                    "is_active": (r_idx == active_r_idx and c_idx == active_c_idx),
+                    "oos": sp["oos"],
+                    "is": sp["is"],
+                    "full": sp["full"],
+                }
+            )
+        grid.append(row_cells)
+
+    # 計算當前參數周邊 3x3 鄰域的高原穩健度診斷（以樣本外 OOS PF >= 1.3 為合格標準）
+    neighbors: List[Dict[str, Any]] = []
+    all_cells: List[Dict[str, Any]] = []
+    for r_idx, row_cells in enumerate(grid):
+        for c_idx, cell in enumerate(row_cells):
+            all_cells.append(cell)
+            if abs(r_idx - active_r_idx) <= 1 and abs(c_idx - active_c_idx) <= 1:
+                neighbors.append(cell)
+
+    def _pass_oos(cell_obj: Dict[str, Any]) -> bool:
+        o = cell_obj["oos"]
+        return bool(o.get("total_trades", 0) > 0 and float(o.get("profit_factor", 0.0)) >= 1.3)
+
+    nb_pass = sum(1 for c in neighbors if _pass_oos(c))
+    nb_tot = max(1, len(neighbors))
+    grid_pass = sum(1 for c in all_cells if _pass_oos(c))
+    grid_pos = sum(1 for c in all_cells if float(c["oos"].get("total_return_pct", 0.0)) > 0)
+
+    nb_ratio = nb_pass / nb_tot
+    if nb_ratio >= 0.75:
+        status = "plateau"
+    elif nb_ratio >= 0.45:
+        status = "moderate"
+    else:
+        status = "isolated_peak"
+
+    return {
+        "axis_preset": eff_preset,
+        "row_label": row_label,
+        "col_label": col_label,
+        "row_vals": row_vals,
+        "col_vals": col_vals,
+        "active_r_idx": active_r_idx,
+        "active_c_idx": active_c_idx,
+        "grid": grid,
+        "oos_split_date": oos_split_date,
+        "diagnosis": {
+            "status": status,
+            "neighbor_pass": nb_pass,
+            "neighbor_total": len(neighbors),
+            "grid_pass": grid_pass,
+            "grid_positive_oos": grid_pos,
+            "grid_total": len(all_cells),
+        },
     }

@@ -439,7 +439,8 @@ def load_market_regime(
     """
     today_str = dt.date.today().isoformat()
     end_s = end_date or today_str
-    warm_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=150)).isoformat()
+    # 往前多抓 170 個日曆日（約 115+ 個交易日），確保起始日當天 MA60 與 60 日相對強弱 (RS60) 皆無空窗期
+    warm_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=170)).isoformat()
 
     mkt_df = load_stock_data("^TWII", start_date=warm_start, end_date=end_s, force_refresh=force_refresh)
     used_sym = "加權指數 ^TWII"
@@ -448,17 +449,21 @@ def load_market_regime(
         used_sym = "0050 台灣50"
 
     if mkt_df.empty:
-        return {}, {"symbol": used_sym, "date": "", "close": 0.0, "ma": 0.0, "is_bull": True}
+        return {}, {"symbol": used_sym, "date": "", "close": 0.0, "ma": 0.0, "is_bull": True, "ret60_map": {}}
 
     mkt_df = mkt_df.sort_values("date").reset_index(drop=True)
     ma_s = mkt_df["close"].rolling(window=ma_period, min_periods=min(20, ma_period)).mean()
+    ret60_s = mkt_df["close"].pct_change(60) * 100.0
 
     bull_map: Dict[str, bool] = {}
-    for d_str, c_val, m_val in zip(mkt_df["date"].astype(str), mkt_df["close"], ma_s):
+    ret60_map: Dict[str, float] = {}
+    for d_str, c_val, m_val, r60_val in zip(mkt_df["date"].astype(str), mkt_df["close"], ma_s, ret60_s):
         if pd.isna(m_val):
             bull_map[d_str] = True
         else:
             bull_map[d_str] = bool(float(c_val) >= float(m_val))
+        if not pd.isna(r60_val):
+            ret60_map[d_str] = round(float(r60_val), 3)
 
     last_idx = len(mkt_df) - 1
     last_d = str(mkt_df["date"].iloc[last_idx])
@@ -470,5 +475,6 @@ def load_market_regime(
         "close": last_c,
         "ma": last_m,
         "is_bull": bull_map.get(last_d, True),
+        "ret60_map": ret60_map,
     }
     return bull_map, latest_info

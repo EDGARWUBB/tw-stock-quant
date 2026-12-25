@@ -31,8 +31,9 @@ def scan_daily_signals(
     target_multiplier: float = 1.2,
     risk_per_trade_pct: float = 1.0,
     account_capital: float = 1_000_000.0,
+    market_ret60_map: Optional[Dict[str, float]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
-    """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股）。"""
+    """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股、支援 ATR 箱高與 RS60 相對強弱）。"""
     t_cfg = trend_config or TrendBreakoutConfig()
     breakout_rows: List[Dict] = []
     watchlist_rows: List[Dict] = []
@@ -49,7 +50,9 @@ def scan_daily_signals(
         last_close = float(df["close"].iloc[last_idx])
 
         if strategy_type == "trend":
-            triggered, latest_near = detect_trend_breakouts(df, t_cfg)
+            triggered, latest_near = detect_trend_breakouts(
+                df, t_cfg, market_ret60_map=market_ret60_map
+            )
 
             matched_sig = None
             for sig in reversed(triggered):
@@ -92,6 +95,8 @@ def scan_daily_signals(
                     "最新收盤": round(last_close, 2),
                     "箱頂突破價": round(matched_sig.breakout_level, 2),
                     "箱幅(%)": matched_sig.box_height_pct,
+                    "箱高(ATR)": matched_sig.box_height_atr,
+                    "相對大盤RS(%)": matched_sig.rs_60d_pct,
                     "突破量比": matched_sig.vol_ratio,
                     "20日均量(張)": int(matched_sig.avg_lots_20d),
                 }
@@ -119,6 +124,8 @@ def scan_daily_signals(
                             "箱頂突破價": round(latest_near.breakout_level, 2),
                             "距突破(%)": round(dist_pct, 2),
                             "箱幅(%)": latest_near.box_height_pct,
+                            "箱高(ATR)": latest_near.box_height_atr,
+                            "相對大盤RS(%)": latest_near.rs_60d_pct,
                             "20日均量(張)": int(latest_near.avg_lots_20d),
                             f"{t_cfg.exit_lookback}日防守價": round(latest_near.defense_low, 2),
                             "最新日期": last_date,

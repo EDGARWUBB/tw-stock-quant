@@ -15,11 +15,12 @@ from backtester import (
     MIN_RELIABLE_SAMPLE_SIZE,
     BacktestConfig,
     TradeRecord,
+    run_parameter_heatmap,
     run_portfolio_backtest,
     simulate_stock_trades,
     trades_to_dataframe,
 )
-from charts import render_equity_chart, render_kline_chart
+from charts import build_parameter_heatmap_html, render_equity_chart, render_kline_chart
 from data_loader import batch_load_stock_data, load_market_regime, load_stock_data
 from patterns.trend_breakout import TrendBreakoutConfig, compute_trend_indicators
 from patterns.w_bottom import WBottomConfig
@@ -222,8 +223,40 @@ with h_c3:
 
         if strategy_type == "trend":
             entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, 40, 5)
-            max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 15, 1))
-            vol_multiplier = st.slider("🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, 1.5, 0.1)
+            box_mode_ui = st.radio(
+                "📏 箱型高度定義",
+                options=["📐 ATR 波動正規化 (推薦)", "📏 固定振幅百分比 (%)"],
+                horizontal=True,
+            )
+            if box_mode_ui.startswith("📐"):
+                box_height_mode = "atr"
+                max_box_atr = float(
+                    st.slider(
+                        "📐 箱高上限 (倍 ATR14，依√N自動縮放)",
+                        4.0,
+                        10.0,
+                        6.5,
+                        0.25,
+                        help="依個股真實波動度 ATR14 正規化箱高：高波動股給合理整理空間、低波動股收緊標準，並依 √(天數/40) 自動縮放。",
+                    )
+                )
+                max_box_height_pct = 15.0
+            else:
+                box_height_mode = "pct"
+                max_box_height_pct = float(st.slider("📏 箱型最大振幅 (%)", 8, 35, 15, 1))
+                max_box_atr = 6.5
+
+            vol_multiplier = st.slider("🔥 突破日量能倍數 (1.0=不限)", 1.0, 3.0, 1.5, 0.1)
+            use_vol_contraction = st.checkbox(
+                "📉 箱內量縮整理（突破前 20日均量 ≤ 1.15×60日均量）",
+                value=True,
+                help="要求箱內整理期間量能沉澱未失控爆量，搭配突破日爆量形成「箱內量縮＋突破量增」。",
+            )
+            use_rs_filter = st.checkbox(
+                "🏆 相對大盤強弱 RS ≥ 0%（只做近 60 日強於大盤領頭股）",
+                value=True,
+                help="個股近 60 日報酬需不遜於加權指數同期表現，過濾弱勢落後補漲股的假突破。",
+            )
             exit_mode_ui = st.radio(
                 "💰 波段主出場（二選一，不疊加干擾）",
                 options=["📉 M日低點通道 (預設)", "🕯️ ATR 吊燈移動停損"],
@@ -241,11 +274,13 @@ with h_c3:
             box_reentry_stop_pct = st.slider("🛡️ 結構停損：跌回箱頂 (%)", 2.0, 7.0, 5.0, 0.5)
             atr_stop_multiplier = st.slider("📐 波動停損上限 (K × ATR14)", 1.5, 4.0, 2.0, 0.25)
             st.caption(
-                "🔒 已精簡出場：僅留「單一初始防線（跌回箱頂 5% / ATR 保護）」＋「單一波段主出場」，已拿掉冗餘固定 -7% 與固定 -12% 移動停損。"
+                "🔒 已內建：ATR 波動正規化箱型、箱內量縮＋突破量增、RS60 強勢排名、單一主出場（已移除固定 -7% / -12% 重疊干擾）。"
             )
 
             use_vol_filter = vol_multiplier > 1.0
             use_box_tightness_filter = True
+            max_vol_contraction_ratio = 1.15
+            min_rs_60d_pct = 0.0
             use_box_reentry_stop = True
             use_atr_stop = True
             use_ma_filter, trend_ma_period, require_ma_align = True, 60, True
@@ -277,7 +312,9 @@ with h_c3:
             use_time_stop = False
             entry_lookback, exit_lookback, use_ma_filter = 40, 20, True
             trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
-            use_box_tightness_filter, max_box_height_pct = True, 15.0
+            use_box_tightness_filter, box_height_mode, max_box_height_pct, max_box_atr = True, "atr", 15.0, 6.5
+            use_vol_contraction, max_vol_contraction_ratio = False, 1.15
+            use_rs_filter, min_rs_60d_pct = False, 0.0
             use_box_reentry_stop, box_reentry_stop_pct = True, 5.0
 
         with st.expander("📅 回測區間 & 帳務設定", expanded=False):
@@ -328,7 +365,13 @@ trend_cfg = TrendBreakoutConfig(
     use_vol_filter=use_vol_filter,
     vol_multiplier=vol_multiplier,
     use_box_tightness_filter=use_box_tightness_filter,
+    box_height_mode=box_height_mode,
     max_box_height_pct=float(max_box_height_pct),
+    max_box_atr=float(max_box_atr),
+    use_vol_contraction=use_vol_contraction,
+    max_vol_contraction_ratio=float(max_vol_contraction_ratio),
+    use_rs_filter=use_rs_filter,
+    min_rs_60d_pct=float(min_rs_60d_pct),
     use_liquidity_filter=use_liquidity_filter,
     min_avg_lots_20d=float(min_lots_filter),
     min_avg_turnover_m_20d=float(min_turnover_m_filter),
@@ -370,6 +413,7 @@ default_pool_str = ", ".join(DEFAULT_STOCK_POOL.keys())
 market_bull_map, market_latest = load_market_regime(
     start_date=start_str, end_date=end_str, ma_period=60
 )
+market_ret60_map: Dict[str, float] = market_latest.get("ret60_map", {})  # type: ignore[assignment]
 
 # ---------------- 精簡 3 分頁 ----------------
 tab1, tab2, tab3 = st.tabs(["📊 看圖", "🔍 找標的", "🗂️ 統計"])
@@ -419,6 +463,7 @@ with tab1:
                 trend_config=trend_cfg,
                 market_bull_map=market_bull_map,
                 oos_split_date=oos_split_str,
+                market_ret60_map=market_ret60_map,
             )
             m = res["metrics"]
             sp_single = res["split_metrics"]
@@ -491,8 +536,10 @@ with tab1:
                     )
                 elif focus_tr_obj.trend_signal is not None:
                     hi_trend_obj = focus_tr_obj.trend_signal
+                    atr_tag = f" / {hi_trend_obj.box_height_atr:.1f}ATR" if hi_trend_obj.box_height_atr > 0 else ""
+                    rs_tag = f" · RS {hi_trend_obj.rs_60d_pct:+.0f}%"
                     pill_html = (
-                        f"箱 <b>{hi_trend_obj.box_low:g}~{hi_trend_obj.breakout_level:g}</b> ({hi_trend_obj.box_height_pct:.0f}%) ｜ "
+                        f"箱 <b>{hi_trend_obj.box_low:g}~{hi_trend_obj.breakout_level:g}</b> ({hi_trend_obj.box_height_pct:.0f}%{atr_tag}{rs_tag}) ｜ "
                         f"買 <b>{focus_tr_obj.entry_price:g}</b> → 出 <b>{focus_tr_obj.exit_price:g}</b> "
                         f"(<b>{focus_tr_obj.net_return_pct:+.1f}%</b> {focus_tr_obj.exit_reason})"
                     )
@@ -503,7 +550,11 @@ with tab1:
             elif mode_type == "near_trend":
                 hi_trend_obj = mode_payload
                 init_range = (max(0, hi_trend_obj.lookback_start_idx - 10), n_total - 1)
-                pill_html = f"👀 收盤 <b>{hi_trend_obj.signal_close:g}</b> · 箱頂 <b>{hi_trend_obj.breakout_level:g}</b> ({hi_trend_obj.box_height_pct:.0f}%)"
+                atr_tag = f" / {hi_trend_obj.box_height_atr:.1f}ATR" if hi_trend_obj.box_height_atr > 0 else ""
+                pill_html = (
+                    f"👀 收盤 <b>{hi_trend_obj.signal_close:g}</b> · 箱頂 <b>{hi_trend_obj.breakout_level:g}</b> "
+                    f"({hi_trend_obj.box_height_pct:.0f}%{atr_tag} · RS {hi_trend_obj.rs_60d_pct:+.0f}%)"
+                )
             else:
                 init_range = (max(0, n_total - int(mode_payload)), n_total - 1)
 
@@ -699,6 +750,7 @@ with tab2:
             target_multiplier=bt_cfg.target_multiplier,
             risk_per_trade_pct=1.0,
             account_capital=float(initial_capital),
+            market_ret60_map=market_ret60_map,
         )
         prog_s.empty()
 
@@ -857,7 +909,7 @@ with tab3:
             bm_df_bt = load_stock_data("^TWII", start_date=start_str, end_date=end_str)
             bm_label_bt = "加權指數 B&H"
 
-        prog.progress(0.97, text="模擬風險倉位組合交易與 IS/OOS 分段...")
+        prog.progress(0.95, text="模擬風險倉位組合交易與 IS/OOS 分段...")
         st.session_state["port_res"] = run_portfolio_backtest(
             stock_dfs_bt,
             w_cfg,
@@ -872,11 +924,44 @@ with tab3:
             risk_per_trade_pct=float(risk_per_trade_pct),
             max_position_pct=float(max_position_pct),
             max_per_sector=int(max_per_sector),
+            market_ret60_map=market_ret60_map,
         )
-        prog.empty()
+        st.session_state["port_dfs"] = stock_dfs_bt
+        st.session_state["port_bm_df"] = bm_df_bt
         st.session_state["port_strat"] = strategy_type
         st.session_state["port_cnt"] = len(stock_dfs_bt)
         st.session_state["port_max_pos"] = max_positions
+        st.session_state["port_sizing_args"] = {
+            "sizing_mode": sizing_mode,
+            "risk_per_trade_pct": float(risk_per_trade_pct),
+            "max_position_pct": float(max_position_pct),
+            "max_per_sector": int(max_per_sector),
+        }
+
+        # 60 檔以內（如精選 42 檔或自訂池）直接秒算預設 5x5 鄰近參數穩健度熱力圖，預設即呈現！
+        default_hm_preset = "w_depth_x_target" if strategy_type == "w_bottom" else "entry_x_exit"
+        if len(stock_dfs_bt) <= 60:
+            prog.progress(0.97, text="計算 5×5 鄰近參數穩健度熱力圖...")
+            st.session_state["port_heatmap"] = run_parameter_heatmap(
+                stock_dfs_bt,
+                w_cfg,
+                bt_cfg,
+                trend_config=trend_cfg,
+                axis_preset=default_hm_preset,
+                max_positions=max_positions,
+                market_bull_map=market_bull_map,
+                market_ret60_map=market_ret60_map,
+                benchmark_df=bm_df_bt,
+                oos_split_date=oos_split_str,
+                sizing_mode=sizing_mode,
+                risk_per_trade_pct=float(risk_per_trade_pct),
+                max_position_pct=float(max_position_pct),
+                max_per_sector=int(max_per_sector),
+            )
+            st.session_state["port_heatmap_preset"] = default_hm_preset
+        else:
+            st.session_state.pop("port_heatmap", None)
+        prog.empty()
 
     if "port_res" in st.session_state and st.session_state.get("port_strat") == strategy_type:
         pres = st.session_state["port_res"]
@@ -990,6 +1075,70 @@ with tab3:
             f"{w_note_part}</div>",
             unsafe_allow_html=True,
         )
+
+        # ---------------- P2: 5x5 二維鄰近參數穩健度熱力圖（辨識穩健高原 vs 過擬合孤峰） ----------------
+        hm_c1, hm_c2, hm_c3 = st.columns([1.5, 1.2, 0.9], vertical_alignment="center")
+        with hm_c1:
+            if strategy_type == "trend":
+                hm_axis_ui = st.radio(
+                    "熱力圖維度",
+                    options=["📦 箱型天數 × 出場參數", "📐 箱高上限 × 突破量比"],
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key="hm_axis_radio",
+                )
+                target_hm_preset = "entry_x_exit" if hm_axis_ui.startswith("📦") else "box_x_vol"
+            else:
+                st.caption("🗺️ 熱力圖維度：頸線最小深度 (%) × 等幅停利倍數")
+                target_hm_preset = "w_depth_x_target"
+        with hm_c2:
+            hm_seg_ui = st.radio(
+                "熱力圖區間",
+                options=["🔬 樣本外OOS", "🧪 樣本內IS", "📊 全區間"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="hm_seg_radio",
+            )
+            hm_seg_key = "oos" if hm_seg_ui.startswith("🔬") else ("is" if hm_seg_ui.startswith("🧪") else "full")
+        with hm_c3:
+            recalc_hm = st.button("🗺️ 重算熱力圖", use_container_width=True)
+
+        need_auto_switch = (
+            "port_heatmap" in st.session_state
+            and st.session_state.get("port_heatmap_preset") != target_hm_preset
+            and st.session_state.get("port_cnt", 0) <= 60
+        )
+        if (recalc_hm or need_auto_switch) and "port_dfs" in st.session_state:
+            hm_prog = st.progress(0.05, text="正在掃描 5×5 鄰近參數網格...")
+            sz_args = st.session_state.get("port_sizing_args", {})
+            st.session_state["port_heatmap"] = run_parameter_heatmap(
+                st.session_state["port_dfs"],
+                w_cfg,
+                bt_cfg,
+                trend_config=trend_cfg,
+                axis_preset=target_hm_preset,
+                max_positions=used_max_pos,
+                market_bull_map=market_bull_map,
+                market_ret60_map=market_ret60_map,
+                benchmark_df=st.session_state.get("port_bm_df"),
+                oos_split_date=split_used,
+                sizing_mode=sz_args.get("sizing_mode", sizing_mode),
+                risk_per_trade_pct=float(sz_args.get("risk_per_trade_pct", risk_per_trade_pct)),
+                max_position_pct=float(sz_args.get("max_position_pct", max_position_pct)),
+                max_per_sector=int(sz_args.get("max_per_sector", max_per_sector)),
+                progress_callback=lambda p, msg: hm_prog.progress(min(max(p, 0.05), 0.99), text=msg),
+            )
+            st.session_state["port_heatmap_preset"] = target_hm_preset
+            hm_prog.empty()
+
+        if "port_heatmap" in st.session_state:
+            hm_html = build_parameter_heatmap_html(
+                st.session_state["port_heatmap"], segment=hm_seg_key
+            )
+            if hm_html:
+                st.markdown(hm_html, unsafe_allow_html=True)
+        else:
+            st.caption("💡 全市場大樣本池可點擊右上「🗺️ 重算熱力圖」執行 5×5 鄰近參數穩健度檢驗。")
 
         with st.expander("🏆 個股表現排行（含個股買進持有對照）", expanded=False):
             st.dataframe(pres["per_stock_df"], use_container_width=True, hide_index=True)
