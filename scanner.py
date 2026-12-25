@@ -29,8 +29,9 @@ def scan_daily_signals(
     use_box_reentry_stop: bool = True,
     box_reentry_stop_pct: float = 5.0,
     target_multiplier: float = 1.2,
-    risk_per_trade_pct: float = 1.0,
-    account_capital: float = 1_000_000.0,
+    risk_per_trade_pct: float = 1.25,
+    account_capital: float = 100_000.0,
+    max_position_pct: float = 30.0,
     market_ret60_map: Optional[Dict[str, float]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """掃描股票池截至最新收盤日的狀態（純做多、已排除無量股、支援 ATR 箱高與 RS60 相對強弱）。"""
@@ -86,7 +87,12 @@ def scan_daily_signals(
 
                 suggested_stop = max(stop_cands) if stop_cands else last_close * 0.93
                 per_share_risk = max(last_close - suggested_stop, last_close * 0.02)
-                rec_shares = int((account_capital * (risk_per_trade_pct / 100.0)) // per_share_risk)
+                risk_shares = int((account_capital * (risk_per_trade_pct / 100.0)) // per_share_risk)
+                if max_position_pct > 0 and last_close > 0:
+                    cap_shares = int((account_capital * (max_position_pct / 100.0)) // last_close)
+                    rec_shares = min(risk_shares, cap_shares)
+                else:
+                    rec_shares = risk_shares
 
                 row_item = {
                     "代碼": code,

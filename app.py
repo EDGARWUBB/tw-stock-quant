@@ -1,5 +1,5 @@
 """
-台股純做多量化回測 & 全市場盤後訊號（極簡手機 App 風格 UI — 凍結參數嚴格驗證版）。
+台股純做多量化回測 & 全市場盤後訊號（極簡手機 App 風格 UI — 10萬零股實戰凍結參數版）。
 """
 
 from __future__ import annotations
@@ -115,7 +115,7 @@ st.markdown(
         overflow: hidden;
         text-overflow: ellipsis;
     }
-    /* 績效損益統一採用國際量化報表色系：獲利翠綠、虧損與大回撤警示紅（與交易清單🟢/🔴、熱力圖一致；K線蠟燭維持台股紅漲綠跌並於圖例標明） */
+    /* 績效損益統一採用國際量化報表色系：獲利翠綠、虧損與大回撤警示紅（K線蠟燭維持台股紅漲綠跌並於圖例標明） */
     .pos-val { color: #059669; }
     .neg-val { color: #dc2626; }
     .trade-pill {
@@ -169,101 +169,133 @@ st.markdown(
 )
 
 
-# ---------------- 凍結穩健預設參數表（支援一鍵還原預設，防誤觸滑桿回不去） ----------------
+# ---------------- 10萬零股實戰凍結預設參數表 & 不滅型持久化狀態管理 ----------------
+# 說明：將真實參數保存在非元件字典 st.session_state["cfg"] 中，避免 Streamlit 在切換策略（箱型↔W底）
+# 或切換部位模式（固定風險↔等權）隱藏條件滑桿時自動回收 widget key 而跳回最小值 (0.25% / 1檔)！
 def _get_frozen_defaults() -> Dict[str, Any]:
     return {
-        "p_use_market_filter": True,
-        "p_min_lots": 1000,
-        # 箱型突破預設（凍結穩健組）
-        "p_entry_lookback": 40,
-        "p_box_mode_ui": "📐 ATR 波動正規化 (推薦)",
-        "p_max_box_atr": 6.5,
-        "p_max_box_pct": 15,
-        "p_vol_mult_trend": 1.5,
-        "p_use_vol_contraction": True,
-        "p_use_rs_filter": True,
-        "p_exit_mode_ui": "📉 M日低點通道 (預設)",
-        "p_exit_lookback": 20,
-        "p_atr_trail_mult": 3.5,
-        "p_box_reentry_stop": 5.0,
-        "p_atr_stop_mult_trend": 2.0,
+        "use_market_filter": True,
+        "min_lots": 1000,
+        # 箱型突破預設（綜合高原穩健組：50日 ATR 箱型 + 1.8x 突破量比 + 20日通道出場）
+        "entry_lookback": 50,
+        "box_mode_ui": "📐 ATR 波動正規化 (推薦)",
+        "max_box_atr": 6.5,
+        "max_box_pct": 15,
+        "vol_mult_trend": 1.8,
+        "use_vol_contraction": True,
+        "use_rs_filter": True,
+        "exit_mode_ui": "📉 M日低點通道 (預設)",
+        "exit_lookback": 20,
+        "atr_trail_mult": 3.5,
+        "box_reentry_stop": 5.0,
+        "atr_stop_mult_trend": 2.0,
         # W 底預設
-        "p_w_bars_range": (10, 55),
-        "p_w_min_depth": 6.0,
-        "p_vol_mult_w": 1.3,
-        "p_w_use_target_tp": True,
-        "p_w_target_mult": 1.2,
-        "p_atr_stop_mult_w": 2.0,
-        # 回測區間與帳務
-        "p_start_date": dt.date.fromisoformat(CANONICAL_BACKTEST_START),
-        "p_end_date": get_tw_today(),
-        "p_oos_split_date": dt.date.fromisoformat(DEFAULT_OOS_SPLIT_DATE),
-        "p_initial_capital": 1_000_000,
-        "p_fee_discount": 0.28,
-        # 組合風控預設
-        "p_sizing_ui": "🎯 固定風險反推股數 (推薦)",
-        "p_risk_per_trade": 1.00,
-        "p_max_positions": 5,
-        "p_max_position_pct": 25,
-        "p_max_per_sector": 2,
-        "p_max_bt_stocks": 250,
+        "w_bars_range": (10, 55),
+        "w_min_depth": 6.0,
+        "vol_mult_w": 1.3,
+        "w_use_target_tp": True,
+        "w_target_mult": 1.2,
+        "atr_stop_mult_w": 2.0,
+        # 回測區間與帳務（預設 10 萬台幣本金 + 2.8 折零股實戰）
+        "start_date": dt.date.fromisoformat(CANONICAL_BACKTEST_START),
+        "end_date": get_tw_today(),
+        "oos_split_date": dt.date.fromisoformat(DEFAULT_OOS_SPLIT_DATE),
+        "initial_capital": 100_000,
+        "fee_discount": 0.28,
+        # 10萬零股最佳化組合風控（單筆風險 1.25% = 1,250元、最多 4 檔、單檔上限 30% = 3萬、同產業≤2檔）
+        "sizing_ui": "🎯 固定風險反推股數 (推薦)",
+        "risk_per_trade": 1.25,
+        "max_positions": 4,
+        "max_position_pct": 30,
+        "max_per_sector": 2,
+        "max_bt_stocks": 250,
     }
 
 
-def _ensure_param_session_defaults() -> None:
+def _init_persistent_cfg() -> None:
     defaults = _get_frozen_defaults()
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
+    if "cfg" not in st.session_state or not isinstance(st.session_state["cfg"], dict):
+        st.session_state["cfg"] = dict(defaults)
+    else:
+        for k, v in defaults.items():
+            if k not in st.session_state["cfg"] or st.session_state["cfg"][k] is None:
+                st.session_state["cfg"][k] = v
+    if "cfg_ver" not in st.session_state:
+        st.session_state["cfg_ver"] = 0
+
+
+def _bind_wkey(name: str) -> str:
+    """在元件渲染前一刻確保 widget key 已由持久化 cfg 注入，杜絕條件切換後滑桿退回 min_value！"""
+    ver = int(st.session_state.get("cfg_ver", 0))
+    wkey = f"w_{name}_v{ver}"
+    if wkey not in st.session_state or st.session_state[wkey] is None:
+        st.session_state[wkey] = st.session_state["cfg"][name]
+    return wkey
+
+
+def _make_sync_cb(name: str, wkey: str):
+    def _cb() -> None:
+        if wkey in st.session_state and st.session_state[wkey] is not None:
+            st.session_state["cfg"][name] = st.session_state[wkey]
+
+    return _cb
 
 
 def _reset_all_params_callback() -> None:
-    for k, v in _get_frozen_defaults().items():
-        st.session_state[k] = v
+    st.session_state["cfg"] = _get_frozen_defaults()
+    st.session_state["cfg_ver"] = int(st.session_state.get("cfg_ver", 0)) + 1
 
 
 def _is_using_frozen_defaults(strategy_type: str) -> bool:
     d = _get_frozen_defaults()
+    cfg = st.session_state["cfg"]
     common_keys = [
-        "p_use_market_filter",
-        "p_min_lots",
-        "p_start_date",
-        "p_oos_split_date",
-        "p_initial_capital",
-        "p_fee_discount",
+        "use_market_filter",
+        "min_lots",
+        "start_date",
+        "oos_split_date",
+        "initial_capital",
+        "fee_discount",
+        "sizing_ui",
+        "risk_per_trade",
+        "max_positions",
+        "max_position_pct",
+        "max_per_sector",
+        "max_bt_stocks",
     ]
     strat_keys = (
         [
-            "p_entry_lookback",
-            "p_box_mode_ui",
-            "p_max_box_atr",
-            "p_max_box_pct",
-            "p_vol_mult_trend",
-            "p_use_vol_contraction",
-            "p_use_rs_filter",
-            "p_exit_mode_ui",
-            "p_exit_lookback",
-            "p_atr_trail_mult",
-            "p_box_reentry_stop",
-            "p_atr_stop_mult_trend",
+            "entry_lookback",
+            "box_mode_ui",
+            "max_box_atr",
+            "max_box_pct",
+            "vol_mult_trend",
+            "use_vol_contraction",
+            "use_rs_filter",
+            "exit_mode_ui",
+            "exit_lookback",
+            "atr_trail_mult",
+            "box_reentry_stop",
+            "atr_stop_mult_trend",
         ]
         if strategy_type == "trend"
         else [
-            "p_w_bars_range",
-            "p_w_min_depth",
-            "p_vol_mult_w",
-            "p_w_use_target_tp",
-            "p_w_target_mult",
-            "p_atr_stop_mult_w",
+            "w_bars_range",
+            "w_min_depth",
+            "vol_mult_w",
+            "w_use_target_tp",
+            "w_target_mult",
+            "atr_stop_mult_w",
         ]
     )
     for k in common_keys + strat_keys:
-        if st.session_state.get(k) != d[k]:
+        if cfg.get(k) != d[k]:
             return False
     return True
 
 
-_ensure_param_session_defaults()
+_init_persistent_cfg()
+CFG: Dict[str, Any] = st.session_state["cfg"]
 
 
 # ---------------- 同日快取鎖定層（確保重整頁面 F5 與跨分頁切換數字 100% 恆定不跳動） ----------------
@@ -339,16 +371,19 @@ def build_split_comparison_df(
 
 
 def render_methodology_disclosure(fee_discount: float, slippage_pct: float, market_sym: str) -> None:
-    """公開透明交代所有回測成交時點、漲跌停鎖死、還原權息來源、交易成本拆解與參數凍結基準。"""
+    """公開透明交代所有回測成交時點、漲跌停鎖死、還原權息來源、交易成本拆解、10萬零股實務與參數凍結基準。"""
     one_way_fee_pct = 0.1425 * fee_discount
     round_trip_fee_pct = one_way_fee_pct * 2.0
     round_trip_slip_pct = slippage_pct * 2.0
     total_stock_cost = round_trip_fee_pct + 0.30 + round_trip_slip_pct
     total_etf_cost = round_trip_fee_pct + 0.10 + round_trip_slip_pct
 
-    with st.expander("📖 回測假設、交易成本拆解與參數凍結說明（專業決策必讀）", expanded=False):
+    with st.expander("📖 回測假設、10萬零股實戰須知、交易成本拆解與參數凍結說明", expanded=False):
         st.markdown(
             f"""
+- **10 萬本金零股實戰最佳化預設**：
+  - 預設以 **`100,000` 元（10 萬）** 本金、**單筆風險 `1.25%`（最多虧 1,250 元）**、**最多同時持倉 `4 檔`**、**單檔上限 `30%`（3 萬）**、**同產業上限 `2 檔`** 運作（單筆平均投入約 `2.1 萬` 零股，不把資金切太碎，亦買得起千元高價強勢股零股；若本金擴增至 100 萬，可將最多持倉調高至 `8 檔`、單筆風險 `1%`、單檔上限 `25%`）。
+  - **券商低消提醒**：實盤下零股前，請確認券商已開啟 **「盤中／盤後零股手續費低消 1 元」**（以單筆 2.1 萬 × 2.8 折算手續費約 `8 元`；若未開啟零股 1 元低消而收一般 20 元低消，摩擦成本會增加）。
 - **成交時點（零未來函數）**：所有指標（箱頂、MA60、ATR14、量比、RS60）僅使用截至 `T` 日收盤已知歷史計算；`T` 日收盤確認突破後，一律以 **`T+1` 隔日開盤價** 執行買進與賣出。
 - **漲跌停鎖死與不追高模擬**：
   - **買不進過濾**：`T+1` 開盤一字漲停鎖死（漲幅 ≥ `9.5%` 且全日 `最高 == 最低`）自動放棄；隔日開盤跳空 `> 5%` 或距箱頂／頸線累計 `> 10%` 啟動不追高保護。
@@ -361,7 +396,7 @@ def render_methodology_disclosure(fee_discount: float, slippage_pct: float, mark
   - 歷史日 K 預設採用 Yahoo Finance `auto_adjust=True` 還原除權息價格（策略與同股／0050 買進持有皆採完全同一套還原序列對齊）；目前大盤濾網與 RS60 基準指數為 **`{market_sym}`**。
   - 全市場母體名單串接 **證交所（TWSE）** 與 **櫃買中心（TPEX）** 官方盤後收盤 OpenAPI（排除權證與無價停牌股，離線時以本地快照備援）。
 - **參數凍結與樣本外驗證聲明（Frozen Date: `{FROZEN_PARAM_DATE}`）**：
-  - 目前預設參數係檢視 `2018–2026` 表現後定版凍結，故 `2025–2026` 已屬「**選參後驗證期（Post-selection OOS）**」；真正的純未知未來盲測（True Forward OOS）以 **`{FROZEN_PARAM_DATE}` 凍結後（2027 年起）** 的市場表現為準。
+  - 目前預設參數（50 日 ATR 箱型 `6.5×`、量比 `1.8x`、量縮確認、RS60、20 日通道出場、大盤 `^TWII` MA60 濾網）係檢視 `2018–2026` 高原穩健區後定版凍結，故 `2025–2026` 已屬「**選參後驗證期（Post-selection OOS）**」；真正的純未知未來盲測（True Forward OOS）以 **`{FROZEN_PARAM_DATE}` 凍結後（2027 年起）** 的市場表現為準。
             """.strip()
         )
 
@@ -388,96 +423,193 @@ with h_c3:
         r_c1, r_c2 = st.columns([1.35, 1.0], vertical_alignment="center")
         with r_c1:
             if is_frozen_now:
-                st.caption(f"🔒 凍結穩健預設 ({FROZEN_PARAM_DATE})")
+                st.caption(f"🔒 10萬實戰凍結預設 ({FROZEN_PARAM_DATE})")
             else:
                 st.caption("✏️ 目前為自訂參數（非預設）")
         with r_c2:
             st.button(
                 "🔄 重設預設",
+                key="reset_frozen_btn",
                 on_click=_reset_all_params_callback,
                 use_container_width=True,
-                help="一鍵將所有策略參數、回測區間與組合風控還原為凍結穩健預設值。",
+                help="一鍵將所有策略參數、10萬本金帳務與組合風控還原為凍結穩健預設值。",
             )
 
+        _k = _bind_wkey("use_market_filter")
         use_market_filter = st.checkbox(
             "☂️ 大盤季線保護傘（加權 ^TWII ≥ MA60 才開新倉）",
-            key="p_use_market_filter",
+            key=_k,
+            on_change=_make_sync_cb("use_market_filter", _k),
             help="台股加權指數 (^TWII) 跌破季線時暫停開新倉，躲過系統性空頭假突破；既有持倉照常走停損停利。",
         )
-        min_lots_filter = st.slider("💧 最低均量門檻 (張)", 200, 5000, step=100, key="p_min_lots")
+        CFG["use_market_filter"] = use_market_filter
+
+        _k = _bind_wkey("min_lots")
+        min_lots_filter = st.slider(
+            "💧 最低均量門檻 (張)",
+            200,
+            5000,
+            step=100,
+            key=_k,
+            on_change=_make_sync_cb("min_lots", _k),
+        )
+        CFG["min_lots"] = min_lots_filter
         use_liquidity_filter = True
         min_turnover_m_filter = 50  # 自動保留成交值 >= 5,000 萬高價股
 
         if strategy_type == "trend":
-            entry_lookback = st.slider("📦 箱型整理天數 (日)", 10, 60, step=5, key="p_entry_lookback")
+            _k = _bind_wkey("entry_lookback")
+            entry_lookback = st.slider(
+                "📦 箱型整理天數 (日)",
+                10,
+                60,
+                step=5,
+                key=_k,
+                on_change=_make_sync_cb("entry_lookback", _k),
+            )
+            CFG["entry_lookback"] = entry_lookback
+
+            _k = _bind_wkey("box_mode_ui")
             box_mode_ui = st.radio(
                 "📏 箱型高度定義",
                 options=["📐 ATR 波動正規化 (推薦)", "📏 固定振幅百分比 (%)"],
                 horizontal=True,
-                key="p_box_mode_ui",
+                key=_k,
+                on_change=_make_sync_cb("box_mode_ui", _k),
             )
+            CFG["box_mode_ui"] = box_mode_ui
+
             if box_mode_ui.startswith("📐"):
                 box_height_mode = "atr"
+                _k = _bind_wkey("max_box_atr")
                 max_box_atr = float(
                     st.slider(
                         "📐 箱高上限 (倍 ATR14，依√N自動縮放)",
                         4.0,
                         10.0,
                         step=0.25,
-                        key="p_max_box_atr",
+                        key=_k,
+                        on_change=_make_sync_cb("max_box_atr", _k),
                         help="依個股真實波動度 ATR14 正規化箱高：高波動股給合理整理空間、低波動股收緊標準，並依 √(天數/40) 自動縮放。",
                     )
                 )
-                max_box_height_pct = float(st.session_state.get("p_max_box_pct", 15))
+                CFG["max_box_atr"] = max_box_atr
+                max_box_height_pct = float(CFG["max_box_pct"])
             else:
                 box_height_mode = "pct"
-                max_box_height_pct = float(
-                    st.slider("📏 箱型最大振幅 (%)", 8, 35, step=1, key="p_max_box_pct")
+                _k = _bind_wkey("max_box_pct")
+                max_box_pct_val = st.slider(
+                    "📏 箱型最大振幅 (%)",
+                    8,
+                    35,
+                    step=1,
+                    key=_k,
+                    on_change=_make_sync_cb("max_box_pct", _k),
                 )
-                max_box_atr = float(st.session_state.get("p_max_box_atr", 6.5))
+                CFG["max_box_pct"] = max_box_pct_val
+                max_box_height_pct = float(max_box_pct_val)
+                max_box_atr = float(CFG["max_box_atr"])
 
-            vol_multiplier = st.slider(
-                "🔥 突破日量能倍數 (1.0=不限)", 1.0, 3.0, step=0.1, key="p_vol_mult_trend"
+            _k = _bind_wkey("vol_mult_trend")
+            vol_multiplier = float(
+                st.slider(
+                    "🔥 突破日量能倍數 (1.0=不限)",
+                    1.0,
+                    3.0,
+                    step=0.1,
+                    key=_k,
+                    on_change=_make_sync_cb("vol_mult_trend", _k),
+                )
             )
+            CFG["vol_mult_trend"] = vol_multiplier
+
+            _k = _bind_wkey("use_vol_contraction")
             use_vol_contraction = st.checkbox(
                 "📉 箱內量縮整理（突破前 20日均量 ≤ 1.15×60日均量）",
-                key="p_use_vol_contraction",
+                key=_k,
+                on_change=_make_sync_cb("use_vol_contraction", _k),
                 help="要求箱內整理期間量能沉澱未失控爆量，搭配突破日爆量形成「箱內量縮＋突破量增」。",
             )
+            CFG["use_vol_contraction"] = use_vol_contraction
+
+            _k = _bind_wkey("use_rs_filter")
             use_rs_filter = st.checkbox(
                 "🏆 相對大盤強弱 RS ≥ 0%（只做近 60 日強於大盤領頭股）",
-                key="p_use_rs_filter",
+                key=_k,
+                on_change=_make_sync_cb("use_rs_filter", _k),
                 help="個股近 60 日報酬需不遜於加權指數同期表現，過濾弱勢落後補漲股的假突破。",
             )
+            CFG["use_rs_filter"] = use_rs_filter
+
+            _k = _bind_wkey("exit_mode_ui")
             exit_mode_ui = st.radio(
                 "💰 波段主出場（二選一，不疊加干擾）",
                 options=["📉 M日低點通道 (預設)", "🕯️ ATR 吊燈移動停損"],
                 horizontal=True,
-                key="p_exit_mode_ui",
+                key=_k,
+                on_change=_make_sync_cb("exit_mode_ui", _k),
             )
+            CFG["exit_mode_ui"] = exit_mode_ui
+
             if exit_mode_ui.startswith("📉"):
                 main_exit_mode = "channel"
-                exit_lookback = st.slider(
-                    "📉 波段停利：跌破近 M 日低點", 5, 35, step=1, key="p_exit_lookback"
-                )
-                atr_trail_multiplier = float(st.session_state.get("p_atr_trail_mult", 3.5))
-            else:
-                main_exit_mode = "atr_trail"
-                atr_trail_multiplier = float(
+                _k = _bind_wkey("exit_lookback")
+                exit_lookback = int(
                     st.slider(
-                        "🕯️ 最高收盤回落 K × ATR14 出場", 2.0, 5.0, step=0.25, key="p_atr_trail_mult"
+                        "📉 波段停利：跌破近 M 日低點",
+                        5,
+                        35,
+                        step=1,
+                        key=_k,
+                        on_change=_make_sync_cb("exit_lookback", _k),
                     )
                 )
-                exit_lookback = int(st.session_state.get("p_exit_lookback", 20))
+                CFG["exit_lookback"] = exit_lookback
+                atr_trail_multiplier = float(CFG["atr_trail_mult"])
+            else:
+                main_exit_mode = "atr_trail"
+                _k = _bind_wkey("atr_trail_mult")
+                atr_trail_multiplier = float(
+                    st.slider(
+                        "🕯️ 最高收盤回落 K × ATR14 出場",
+                        2.0,
+                        5.0,
+                        step=0.25,
+                        key=_k,
+                        on_change=_make_sync_cb("atr_trail_mult", _k),
+                    )
+                )
+                CFG["atr_trail_mult"] = atr_trail_multiplier
+                exit_lookback = int(CFG["exit_lookback"])
 
-            box_reentry_stop_pct = st.slider(
-                "🛡️ 結構停損：跌回箱頂 (%)", 2.0, 7.0, step=0.5, key="p_box_reentry_stop"
+            _k = _bind_wkey("box_reentry_stop")
+            box_reentry_stop_pct = float(
+                st.slider(
+                    "🛡️ 結構停損：跌回箱頂 (%)",
+                    2.0,
+                    7.0,
+                    step=0.5,
+                    key=_k,
+                    on_change=_make_sync_cb("box_reentry_stop", _k),
+                )
             )
-            atr_stop_multiplier = st.slider(
-                "📐 波動停損上限 (K × ATR14)", 1.5, 4.0, step=0.25, key="p_atr_stop_mult_trend"
+            CFG["box_reentry_stop"] = box_reentry_stop_pct
+
+            _k = _bind_wkey("atr_stop_mult_trend")
+            atr_stop_multiplier = float(
+                st.slider(
+                    "📐 波動停損上限 (K × ATR14)",
+                    1.5,
+                    4.0,
+                    step=0.25,
+                    key=_k,
+                    on_change=_make_sync_cb("atr_stop_mult_trend", _k),
+                )
             )
+            CFG["atr_stop_mult_trend"] = atr_stop_multiplier
+
             st.caption(
-                "🔒 已內建：ATR 波動正規化箱型、箱內量縮＋突破量增、RS60 強勢排名、單一主出場（已移除固定 -7% / -12% 重疊干擾）。"
+                "🔒 10萬零股實戰凍結組：50日 ATR 箱型(6.5×)、量比 1.8x、箱內量縮、RS60 強勢股、20日通道出場、大盤季線保護傘。"
             )
 
             use_vol_filter = vol_multiplier > 1.0
@@ -490,26 +622,86 @@ with h_c3:
             use_channel_exit = main_exit_mode == "channel"
             trailing_stop_pct = 12.0
             use_time_stop = False
-            pivot_window, min_bars, max_bars = 5, 10, 55
-            min_foot_diff, max_foot_diff, min_depth_pct = -3.0, 5.0, 6.0
-            use_foot_stop, use_target_tp, target_multiplier = True, False, 1.2
+            pivot_window = 5
+            min_bars, max_bars = CFG["w_bars_range"]
+            min_foot_diff, max_foot_diff = -3.0, 5.0
+            min_depth_pct = float(CFG["w_min_depth"])
+            use_foot_stop, use_target_tp, target_multiplier = True, False, float(CFG["w_target_mult"])
         else:
-            min_bars, max_bars = st.slider("📐 兩腳間隔範圍 (日)", 8, 80, key="p_w_bars_range")
-            min_depth_pct = st.slider("📏 頸線最小深度 (%)", 4.0, 20.0, step=0.5, key="p_w_min_depth")
-            vol_multiplier = st.slider(
-                "🔥 突破量能倍數 (1.0=不限)", 1.0, 3.0, step=0.1, key="p_vol_mult_w"
+            _k = _bind_wkey("w_bars_range")
+            w_bars_tuple = st.slider(
+                "📐 兩腳間隔範圍 (日)",
+                8,
+                80,
+                key=_k,
+                on_change=_make_sync_cb("w_bars_range", _k),
             )
+            CFG["w_bars_range"] = w_bars_tuple
+            min_bars, max_bars = w_bars_tuple
+
+            _k = _bind_wkey("w_min_depth")
+            min_depth_pct = float(
+                st.slider(
+                    "📏 頸線最小深度 (%)",
+                    4.0,
+                    20.0,
+                    step=0.5,
+                    key=_k,
+                    on_change=_make_sync_cb("w_min_depth", _k),
+                )
+            )
+            CFG["w_min_depth"] = min_depth_pct
+
+            _k = _bind_wkey("vol_mult_w")
+            vol_multiplier = float(
+                st.slider(
+                    "🔥 突破量能倍數 (1.0=不限)",
+                    1.0,
+                    3.0,
+                    step=0.1,
+                    key=_k,
+                    on_change=_make_sync_cb("vol_mult_w", _k),
+                )
+            )
+            CFG["vol_mult_w"] = vol_multiplier
+
+            _k = _bind_wkey("w_use_target_tp")
             use_target_tp = st.checkbox(
-                "🎯 啟用等幅滿足停利（關閉則改走順勢追蹤）", key="p_w_use_target_tp"
+                "🎯 啟用等幅滿足停利（關閉則改走順勢追蹤）",
+                key=_k,
+                on_change=_make_sync_cb("w_use_target_tp", _k),
             )
-            target_multiplier = (
-                st.slider("💰 等幅停利倍數", 0.8, 2.5, step=0.1, key="p_w_target_mult")
-                if use_target_tp
-                else float(st.session_state.get("p_w_target_mult", 1.2))
+            CFG["w_use_target_tp"] = use_target_tp
+
+            if use_target_tp:
+                _k = _bind_wkey("w_target_mult")
+                target_multiplier = float(
+                    st.slider(
+                        "💰 等幅停利倍數",
+                        0.8,
+                        2.5,
+                        step=0.1,
+                        key=_k,
+                        on_change=_make_sync_cb("w_target_mult", _k),
+                    )
+                )
+                CFG["w_target_mult"] = target_multiplier
+            else:
+                target_multiplier = float(CFG["w_target_mult"])
+
+            _k = _bind_wkey("atr_stop_mult_w")
+            atr_stop_multiplier = float(
+                st.slider(
+                    "📐 波動停損上限 (K × ATR14)",
+                    1.5,
+                    4.0,
+                    step=0.25,
+                    key=_k,
+                    on_change=_make_sync_cb("atr_stop_mult_w", _k),
+                )
             )
-            atr_stop_multiplier = st.slider(
-                "📐 波動停損上限 (K × ATR14)", 1.5, 4.0, step=0.25, key="p_atr_stop_mult_w"
-            )
+            CFG["atr_stop_mult_w"] = atr_stop_multiplier
+
             st.caption("🔒 已內建：5日轉折無未來函數、跌破右腳 / ATR 停損、20日低點防守、隔日跳空 >5% 不追高。")
 
             pivot_window = 5
@@ -518,38 +710,77 @@ with h_c3:
             use_foot_stop = True
             use_atr_stop = True
             main_exit_mode = "channel"
-            atr_trail_multiplier = 3.5
+            atr_trail_multiplier = float(CFG["atr_trail_mult"])
             trailing_stop_pct = 10.0
             use_time_stop = False
-            entry_lookback, exit_lookback, use_ma_filter = 40, 20, True
+            entry_lookback = int(CFG["entry_lookback"])
+            exit_lookback = int(CFG["exit_lookback"])
+            use_ma_filter = True
             trend_ma_period, require_ma_align, use_channel_exit = 60, True, True
-            use_box_tightness_filter, box_height_mode, max_box_height_pct, max_box_atr = True, "atr", 15.0, 6.5
+            use_box_tightness_filter = True
+            box_height_mode = "atr"
+            max_box_height_pct = float(CFG["max_box_pct"])
+            max_box_atr = float(CFG["max_box_atr"])
             use_vol_contraction, max_vol_contraction_ratio = False, 1.15
             use_rs_filter, min_rs_60d_pct = False, 0.0
-            use_box_reentry_stop, box_reentry_stop_pct = True, 5.0
+            use_box_reentry_stop = True
+            box_reentry_stop_pct = float(CFG["box_reentry_stop"])
 
-        with st.expander("📅 回測區間 & 帳務設定", expanded=False):
+        with st.expander("📅 回測區間 & 帳務設定（預設 10 萬零股）", expanded=False):
             dc1, dc2 = st.columns(2)
             with dc1:
+                _k = _bind_wkey("start_date")
                 start_date_val = st.date_input(
                     "起始（含2018/2020/2022空頭）",
                     min_value=dt.date(2012, 1, 1),
-                    key="p_start_date",
+                    key=_k,
+                    on_change=_make_sync_cb("start_date", _k),
                 )
+                CFG["start_date"] = start_date_val
             with dc2:
-                end_date_val = st.date_input("結束", key="p_end_date")
+                _k = _bind_wkey("end_date")
+                end_date_val = st.date_input(
+                    "結束",
+                    key=_k,
+                    on_change=_make_sync_cb("end_date", _k),
+                )
+                CFG["end_date"] = end_date_val
+
+            _k = _bind_wkey("oos_split_date")
             oos_split_val = st.date_input(
                 "🔬 樣本外 (OOS) 切分日",
                 min_value=dt.date(2014, 1, 1),
-                key="p_oos_split_date",
+                key=_k,
+                on_change=_make_sync_cb("oos_split_date", _k),
                 help="切分日前為樣本內 (IS 參數開發期)，切分日(含)後為樣本外 (OOS 驗證期)。",
             )
-            initial_capital = st.number_input(
-                "初始資金", 100_000, 100_000_000, step=100_000, key="p_initial_capital"
+            CFG["oos_split_date"] = oos_split_val
+
+            _k = _bind_wkey("initial_capital")
+            initial_capital = int(
+                st.number_input(
+                    "初始資金 (元)",
+                    10_000,
+                    100_000_000,
+                    step=10_000,
+                    key=_k,
+                    on_change=_make_sync_cb("initial_capital", _k),
+                )
             )
-            fee_discount = st.number_input(
-                "手續費折數", 0.10, 1.00, step=0.02, key="p_fee_discount"
+            CFG["initial_capital"] = initial_capital
+
+            _k = _bind_wkey("fee_discount")
+            fee_discount = float(
+                st.number_input(
+                    "手續費折數（請確認零股低消 1 元）",
+                    0.10,
+                    1.00,
+                    step=0.02,
+                    key=_k,
+                    on_change=_make_sync_cb("fee_discount", _k),
+                )
             )
+            CFG["fee_discount"] = fee_discount
 
         use_chase_filter, max_next_open_gap_pct, max_entry_chase_pct = True, 5.0, 10.0
         use_pct_stop, stop_loss_pct = False, 7.0
@@ -714,8 +945,6 @@ with tab1:
             m_is = sp_single["is"]
             trades_list: List[TradeRecord] = res["trades"]
 
-            # 精簡焦點選單：預設顯示「最新行情（近 6 月）」讓表頭最新價與畫面 K 線一致不誤讀；
-            # 若當下有正在成形／未平倉訊號則自動置頂，歷史舊交易亦可在下拉選單一鍵切換特寫！
             focus_options: List[str] = []
             focus_map: Dict[str, tuple] = {}
 
@@ -965,7 +1194,7 @@ with tab2:
     if pool_mode_scan == "🌐 全市場活躍股":
         st.caption(
             f"📌 **全市場活躍股母體定義**：證交所上市（TWSE）＋櫃買上櫃（TPEX）全部普通股（排除 ETF／權證）"
-            f" → 保留「單日成交量 ≥ `{min_lots_filter:,}` 張」或「單日成交值 ≥ `{min_turnover_m_filter:,} 百萬`（5,000萬）」之全數活躍股（不截斷檔數）。"
+            f" → 保留「單日成交量 ≥ `{min_lots_filter:,}` 張」或「單日成交值 ≥ `{min_turnover_m_filter:,} 百萬`（5,000萬）」之全數活躍股（依目前本金 `{initial_capital:,}` 元與單筆 `{CFG['risk_per_trade']:g}%` 風險／單檔 `{CFG['max_position_pct']}%` 上限自動換算建議零股股數）。"
         )
 
     custom_scan_str = default_pool_str
@@ -985,7 +1214,7 @@ with tab2:
                 min_lots=eff_lots,
                 min_turnover_m=eff_val,
                 include_etf=include_etf_scan,
-                max_stocks=None,  # 不設隱藏上限，全數掃描所有流動性達標股
+                max_stocks=None,
                 force_refresh=force_scan_refresh,
             )
         elif pool_mode_scan == "⭐ 精選42檔":
@@ -1023,8 +1252,9 @@ with tab2:
             use_box_reentry_stop=bt_cfg.use_box_reentry_stop,
             box_reentry_stop_pct=bt_cfg.box_reentry_stop_pct,
             target_multiplier=bt_cfg.target_multiplier,
-            risk_per_trade_pct=1.0,
+            risk_per_trade_pct=float(CFG["risk_per_trade"]),
             account_capital=float(initial_capital),
+            max_position_pct=float(CFG["max_position_pct"]),
             market_ret60_map=market_ret60_map,
         )
         prog_s.empty()
@@ -1116,60 +1346,102 @@ with tab3:
     with b_c1:
         pool_mode_bt = st.radio(
             "回測池",
-            options=["⭐ 精選42檔", "🌐 全市場活躍股", "✏️ 自訂"],
+            options=["🌐 全市場活躍股", "⭐ 精選42檔", "✏️ 自訂"],
             horizontal=True,
             label_visibility="collapsed",
             key="pool_mode_bt",
         )
     with b_c2:
         with st.popover("組合設定", use_container_width=True):
+            _k = _bind_wkey("sizing_ui")
             sizing_ui = st.radio(
                 "⚖️ 部位資金配置",
                 options=["🎯 固定風險反推股數 (推薦)", "📦 等權空位均分"],
-                key="p_sizing_ui",
+                key=_k,
+                on_change=_make_sync_cb("sizing_ui", _k),
             )
+            CFG["sizing_ui"] = sizing_ui
             sizing_mode = "risk" if sizing_ui.startswith("🎯") else "equal"
+
             if sizing_mode == "risk":
-                risk_per_trade_pct = st.slider(
-                    "🛡️ 單筆最大風險 (% 總資金)",
-                    0.25,
-                    2.50,
-                    step=0.25,
-                    key="p_risk_per_trade",
-                    help="依『進場價 → 初始停損價（含台股稅費滑價）』距離反推買進整數股數：停損越寬買越少，控制每筆最大虧損於 0.5%~1.0% 總資金。",
+                _k = _bind_wkey("risk_per_trade")
+                risk_per_trade_pct = float(
+                    st.slider(
+                        "🛡️ 單筆最大風險 (% 總資金)",
+                        0.25,
+                        2.50,
+                        step=0.25,
+                        key=_k,
+                        on_change=_make_sync_cb("risk_per_trade", _k),
+                        help="10萬本金預設 1.25%（單筆最多虧 1,250 元），依『進場價 → 初始停損價（含台股稅費滑價）』距離自動反推買進零股股數。",
+                    )
                 )
+                CFG["risk_per_trade"] = risk_per_trade_pct
             else:
-                risk_per_trade_pct = float(st.session_state.get("p_risk_per_trade", 1.00))
-            max_positions = st.slider("🔢 最多同時持倉檔數", 1, 20, key="p_max_positions")
-            max_position_pct = float(
-                st.slider("🧱 單檔最高倉位上限 (%)", 10, 50, step=5, key="p_max_position_pct")
+                risk_per_trade_pct = float(CFG["risk_per_trade"])
+
+            _k = _bind_wkey("max_positions")
+            max_positions = int(
+                st.slider(
+                    "🔢 最多同時持倉檔數",
+                    1,
+                    20,
+                    key=_k,
+                    on_change=_make_sync_cb("max_positions", _k),
+                    help="10萬零股實戰預設最多同時 4 檔（每檔約 2~3 萬零股，避免切太碎）；若為 100 萬以上資金可調至 8 檔。",
+                )
             )
-            max_per_sector = st.slider(
-                "🏭 同產業最多同時持倉 (0=不限)",
-                0,
+            CFG["max_positions"] = max_positions
+
+            _k = _bind_wkey("max_position_pct")
+            max_pos_pct_val = st.slider(
+                "🧱 單檔最高倉位上限 (%)",
                 10,
-                key="p_max_per_sector",
-                help="避免多頭時訊號同時擠在半導體或金融股導致高度相關曝險。",
-            )
-            max_bt_stocks = st.slider(
-                "🌐 全市場活躍股取成交值前 N 檔 (調至 700=全數納入)",
                 50,
-                800,
-                step=50,
-                key="p_max_bt_stocks",
-                help="因 9 年長歷史回測資料量較大，預設取成交值最高前 250 檔；拉至 700+ 即可與「找標的」一樣納入全數 ~550 檔流動性達標股。",
+                step=5,
+                key=_k,
+                on_change=_make_sync_cb("max_position_pct", _k),
             )
+            CFG["max_position_pct"] = max_pos_pct_val
+            max_position_pct = float(max_pos_pct_val)
+
+            _k = _bind_wkey("max_per_sector")
+            max_per_sector = int(
+                st.slider(
+                    "🏭 同產業最多同時持倉 (0=不限)",
+                    0,
+                    10,
+                    key=_k,
+                    on_change=_make_sync_cb("max_per_sector", _k),
+                    help="避免多頭時訊號同時擠在半導體或金融股導致高度相關曝險。",
+                )
+            )
+            CFG["max_per_sector"] = max_per_sector
+
+            _k = _bind_wkey("max_bt_stocks")
+            max_bt_stocks = int(
+                st.slider(
+                    "🌐 全市場活躍股取成交值前 N 檔 (調至 700=全數納入)",
+                    50,
+                    800,
+                    step=50,
+                    key=_k,
+                    on_change=_make_sync_cb("max_bt_stocks", _k),
+                    help="因 9 年長歷史回測資料量較大，預設取成交值最高前 250 檔；拉至 700+ 即可與「找標的」一樣納入全數 ~550 檔流動性達標股。",
+                )
+            )
+            CFG["max_bt_stocks"] = max_bt_stocks
 
     if pool_mode_bt == "🌐 全市場活躍股":
         cap_desc = f"依成交值排序取前 **{max_bt_stocks}** 檔（可於右側「組合設定」拉至 700+ 納入全數達標股）"
         st.caption(
-            f"📌 **全市場回測母體漏斗**：上市櫃普通股（排除 ETF／權證）"
-            f" → 流動性篩選（單日 ≥ `{min_lots_filter:,}` 張 或 成交值 ≥ `5,000 萬`）→ {cap_desc}。"
+            f"📌 **10萬零股實戰預設（本金 `{initial_capital:,}` 元｜單筆風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔｜單檔 ≤`{max_position_pct:g}%`）** — "
+            f"母體漏斗：上市櫃普通股（排除 ETF／權證）→ 單日 ≥ `{min_lots_filter:,}` 張或 ≥ `5,000 萬` → {cap_desc}。"
         )
     elif pool_mode_bt == "⭐ 精選42檔":
         st.caption(
-            "📌 **精選 42 檔母體與策略定位**：涵蓋台灣 50 核心權值、中大型電子傳產金融與代表性 ETF。"
-            " 本策略在此池定位為「**控回撤防禦型策略**」（空頭期大盤濾網空手避險、最大回撤約小於 0050 一半，但在台積電單邊長牛段總報酬會低於 0050 買進持有）。"
+            f"📌 **精選 42 檔母體（本金 `{initial_capital:,}` 元｜單筆風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔）**："
+            "涵蓋台灣 50 核心權值、中大型電子傳產金融與代表性 ETF，空頭期大盤濾網空手避險、最大回撤約小於 0050 一半。"
         )
 
     custom_bt_str = default_pool_str
@@ -1331,7 +1603,6 @@ with tab3:
             ]
         )
 
-        # 誠實標示策略風險報酬定位（少賺回撤小 vs 超額報酬）
         if pm.get("has_benchmark") and pm["excess_return_pct"] < 0 and abs(pm["mdd_pct"]) < abs(pm["benchmark_mdd_pct"]) * 0.75:
             st.markdown(
                 f'<div class="info-pill">🛡️ <b>策略風險報酬定位（防禦控回撤型）</b>：本次母體（{funnel_used}）組合總報酬 '
@@ -1354,9 +1625,9 @@ with tab3:
 
         sz_mode_used = sz.get("sizing_mode", "risk")
         sz_tag = (
-            f"單筆風險 {sz.get('risk_per_trade_pct', 1.0):g}% / 單檔≤{sz.get('max_position_pct', 25):g}%"
+            f"單筆風險 {sz.get('risk_per_trade_pct', 1.25):g}% / 單檔≤{sz.get('max_position_pct', 30):g}%"
             if sz_mode_used == "risk"
-            else f"等權均分 / 單檔≤{sz.get('max_position_pct', 25):g}%"
+            else f"等權均分 / 單檔≤{sz.get('max_position_pct', 30):g}%"
         )
         sec_tag = (
             f" / 同產業≤{sz.get('max_per_sector', 2)}檔"
@@ -1392,8 +1663,8 @@ with tab3:
         st.markdown(
             f'<div class="warn-pill">{sample_warn_part}'
             f'實盤倉位設定：<b>{sz_tag}{sec_tag}</b>，{sizing_telemetry}<br/>'
-            f'📌 <b>存活者偏誤與參數凍結提醒</b>：股票池由當前在市名單篩選（不含歷史下市／剔除股，回測天生偏樂觀）；'
-            f'且預設參數於 <b>{FROZEN_PARAM_DATE}</b> 檢視過 2025–2026 結果後定版凍結，故 2025–2026 已非純未碰過驗證集，<b>真正的未知未來盲測以 {FROZEN_PARAM_DATE} 凍結後（2027 年起）為準</b>。'
+            f'📌 <b>存活者偏誤與參數凍結提醒</b>：股票池由當前在市成交值名單篩選（含贏家偏誤，回測數字須打折看）；'
+            f'預設參數於 <b>{FROZEN_PARAM_DATE}</b> 針對 10 萬零股實戰定版凍結，<b>真正的未知未來盲測以 {FROZEN_PARAM_DATE} 凍結後（2027 年起）為準</b>。'
             f"{w_note_part}</div>",
             unsafe_allow_html=True,
         )

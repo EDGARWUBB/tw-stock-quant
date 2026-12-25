@@ -311,12 +311,13 @@ def test_failed_breakout_box_reentry_stop():
 
 
 def test_line_bot_notify_formatting_and_config():
-    """驗證 LINE 盤後推播固定參數、最新日期過濾與訊息組裝（含空訊號必傳）。"""
+    """驗證 LINE 盤後推播固定參數（10萬實戰凍結組）、最新日期過濾與訊息組裝（含空訊號必傳）。"""
     cfg = build_fixed_trend_config()
-    assert cfg.entry_lookback == 40
+    assert cfg.entry_lookback == 50
     assert cfg.exit_lookback == 20
-    assert cfg.max_box_height_pct == 15.0
-    assert cfg.vol_multiplier == 1.5
+    assert cfg.box_height_mode == "atr" and cfg.max_box_atr == 6.5
+    assert cfg.vol_multiplier == 1.8
+    assert cfg.use_vol_contraction and cfg.use_rs_filter
     assert cfg.use_ma_filter and cfg.trend_ma_period == 60
     assert cfg.use_horizontal_filter
     assert cfg.min_avg_lots_20d == 1000.0 and cfg.min_avg_turnover_m_20d == 50.0

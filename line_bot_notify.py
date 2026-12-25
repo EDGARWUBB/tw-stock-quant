@@ -40,19 +40,23 @@ STREAMLIT_APP_URL = "https://tw-stock-quant-lkv7lfnepezz6kv3r3k2mk.streamlit.app
 LINE_PUSH_API_URL = "https://api.line.me/v2/bot/message/push"
 LINE_MAX_TEXT_LEN = 4900  # LINE 單則文字上限 5,000 字，預留緩衝
 
-# 固定策略參數（已回測驗證）
-ENTRY_LOOKBACK = 40
+# 固定策略參數（10萬零股實戰凍結高原穩健版：2026-12-26 定版）
+ENTRY_LOOKBACK = 50
 EXIT_LOOKBACK = 20
+MAX_BOX_ATR = 6.5
 MAX_BOX_HEIGHT_PCT = 15.0
-VOL_MULTIPLIER = 1.5
+VOL_MULTIPLIER = 1.8
 BOX_REENTRY_STOP_PCT = 5.0  # 假突破停損價 = 箱頂 × 0.95
 WATCH_DISTANCE_PCT = 3.0    # 距離箱頂 3% 以內（-3% ~ 0%）
 MIN_AVG_LOTS_20D = 1000.0
 MIN_AVG_TURNOVER_M_20D = 50.0
+DEFAULT_ACCOUNT_CAPITAL = 100_000.0
+DEFAULT_RISK_PER_TRADE_PCT = 1.25
+DEFAULT_MAX_POS_PCT = 30.0
 
 
 def build_fixed_trend_config() -> TrendBreakoutConfig:
-    """建立已回測驗證的固定箱型突破策略設定（純做多、含 MA60 趨勢與真橫盤濾網）。"""
+    """建立已回測驗證的固定箱型突破策略設定（純做多、50日ATR箱型、量縮+爆量1.8x、RS60與MA60濾網）。"""
     return TrendBreakoutConfig(
         entry_lookback=ENTRY_LOOKBACK,
         exit_lookback=EXIT_LOOKBACK,
@@ -63,9 +67,15 @@ def build_fixed_trend_config() -> TrendBreakoutConfig:
         vol_ma_period=20,
         vol_multiplier=VOL_MULTIPLIER,
         use_box_tightness_filter=True,
+        box_height_mode="atr",
+        max_box_atr=MAX_BOX_ATR,
         max_box_height_pct=MAX_BOX_HEIGHT_PCT,
         use_horizontal_filter=True,
         max_box_drift_ratio=0.60,
+        use_vol_contraction=True,
+        max_vol_contraction_ratio=1.15,
+        use_rs_filter=True,
+        min_rs_60d_pct=0.0,
         use_liquidity_filter=True,
         min_avg_lots_20d=MIN_AVG_LOTS_20D,
         min_avg_turnover_m_20d=MIN_AVG_TURNOVER_M_20D,
@@ -146,7 +156,7 @@ def format_line_message(
     if total_universe > 0 and scanned_count > 0:
         lines.append(f"掃描範圍：全市場 {total_universe} 檔 → 流動性達標 {scanned_count} 檔")
     lines.append(
-        f"固定參數：{ENTRY_LOOKBACK}日箱型｜箱幅≤{MAX_BOX_HEIGHT_PCT:.0f}%｜量比≥{VOL_MULTIPLIER}x｜假突破停損-{BOX_REENTRY_STOP_PCT:.0f}%"
+        f"凍結參數：{ENTRY_LOOKBACK}日ATR箱型(≤{MAX_BOX_ATR:g}x)｜量縮+突破量≥{VOL_MULTIPLIER}x｜RS60≥0%｜停損-{BOX_REENTRY_STOP_PCT:.0f}%"
     )
     lines.append("")
 
@@ -283,8 +293,9 @@ def run_daily_scan_and_build_message(
     )
     print(f"      成功載入 {len(stock_dfs)} 檔日 K 資料")
 
-    print("[4/4] 執行箱型突破掃描 (40日 / 箱幅≤15% / 量比≥1.5x / MA60 / 真橫盤)...")
+    print("[4/4] 執行箱型突破掃描 (50日ATR箱型 / 量縮+量比≥1.8x / RS60 / MA60)...")
     trend_cfg = build_fixed_trend_config()
+    mkt_ret60_map = market_latest.get("ret60_map", {}) if isinstance(market_latest, dict) else {}
     breakout_df, watchlist_df, _ = scan_daily_signals(
         stock_dfs=stock_dfs,
         w_config=WBottomConfig(),
@@ -295,6 +306,10 @@ def run_daily_scan_and_build_message(
         stop_loss_pct=7.0,
         use_box_reentry_stop=True,
         box_reentry_stop_pct=BOX_REENTRY_STOP_PCT,
+        risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT,
+        account_capital=DEFAULT_ACCOUNT_CAPITAL,
+        max_position_pct=DEFAULT_MAX_POS_PCT,
+        market_ret60_map=mkt_ret60_map,  # type: ignore[arg-type]
     )
 
     breakout_df, watchlist_df, effective_date = _filter_to_latest_trading_date(
