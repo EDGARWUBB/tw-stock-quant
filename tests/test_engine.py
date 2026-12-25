@@ -11,7 +11,14 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backtester import BacktestConfig, run_portfolio_backtest, simulate_stock_trades
+from backtester import (
+    MIN_RELIABLE_SAMPLE_SIZE,
+    BacktestConfig,
+    TradeRecord,
+    compute_period_split_metrics,
+    run_portfolio_backtest,
+    simulate_stock_trades,
+)
 from charts import build_equity_html, build_kline_html
 from data_loader import batch_load_stock_data, load_stock_data
 from line_bot_notify import (
@@ -367,11 +374,137 @@ def test_line_bot_notify_formatting_and_config():
     assert STREAMLIT_APP_URL in empty_msg
 
 
+def test_p0_benchmark_and_is_oos_split_invariants():
+    """驗證 P0 核心邏輯：買進持有對照、0050 對齊、IS/OOS 複利守恆與分段獨立回撤、低樣本警示與圖表標記。"""
+    # 1. 構造跨 2024 (IS) -> 2025 (OOS) 的淨值曲線：
+    #    IS: 1,000,000 -> 先漲到 1,500,000 再回檔到 1,200,000 (IS MDD = -20%, IS 報酬 = +20%)
+    #    OOS: 從 1,200,000 一路漲到 1,500,000 (OOS 報酬 = +25%, OOS 區間內無回撤 MDD = 0.0%，絕不能被 IS 的 1,500,000 高點汙染！)
+    #    全區間報酬: (1 + 0.20) * (1 + 0.25) - 1 = +50.0%
+    eq_df = pd.DataFrame(
+        {
+            "date": ["2024-06-03", "2024-09-02", "2024-12-31", "2025-01-02", "2025-06-02"],
+            "equity": [1_000_000.0, 1_500_000.0, 1_200_000.0, 1_320_000.0, 1_500_000.0],
+            "drawdown_pct": [0.0, 0.0, -20.0, -12.0, 0.0],
+            "benchmark_equity": [1_000_000.0, 1_100_000.0, 1_250_000.0, 1_200_000.0, 1_500_000.0],
+        }
+    )
+    t_is = TradeRecord(
+        strategy_type="trend",
+        code="2330",
+        name="台積電",
+        signal_date="2024-06-03",
+        signal_idx=0,
+        entry_date="2024-06-04",
+        entry_idx=1,
+        entry_price=800.0,
+        exit_date="2024-12-31",
+        exit_idx=2,
+        exit_price=960.0,
+        hold_days=120,
+        gross_return_pct=20.5,
+        net_return_pct=20.0,
+        exit_reason="跌破20日低點出場",
+        is_open=False,
+        breakout_price=795.0,
+        support_price=750.0,
+    )
+    t_oos = TradeRecord(
+        strategy_type="trend",
+        code="2330",
+        name="台積電",
+        signal_date="2025-01-02",
+        signal_idx=3,
+        entry_date="2025-01-03",
+        entry_idx=4,
+        entry_price=1000.0,
+        exit_date="2025-06-02",
+        exit_idx=4,
+        exit_price=1250.0,
+        hold_days=95,
+        gross_return_pct=25.5,
+        net_return_pct=25.0,
+        exit_reason="跌破20日低點出場",
+        is_open=False,
+        breakout_price=995.0,
+        support_price=940.0,
+    )
+
+    sp = compute_period_split_metrics([t_is, t_oos], eq_df, initial_capital=1_000_000.0, split_date="2025-01-01")
+    m_is, m_oos, m_full = sp["is"], sp["oos"], sp["full"]
+
+    # 交易筆數守恆 + 低樣本標記 (< 30 筆)
+    assert m_is["total_trades"] == 1 and m_oos["total_trades"] == 1 and m_full["total_trades"] == 2
+    assert m_full["low_sample"] is True and MIN_RELIABLE_SAMPLE_SIZE == 30
+
+    # 複利報酬守恆: (1 + 20%) * (1 + 25%) = 1.50 (+50%)
+    assert abs(m_is["total_return_pct"] - 20.0) < 1e-6
+    assert abs(m_oos["total_return_pct"] - 25.0) < 1e-6
+    assert abs(m_full["total_return_pct"] - 50.0) < 1e-6
+
+    # 基準買進持有報酬與超額報酬守恆: IS +25%, OOS 1,250,000 -> 1,500,000 (+20%), Full +50%
+    assert m_full["has_benchmark"] is True
+    assert abs(m_is["benchmark_return_pct"] - 25.0) < 1e-6
+    assert abs(m_oos["benchmark_return_pct"] - 20.0) < 1e-6
+    assert abs(m_full["benchmark_return_pct"] - 50.0) < 1e-6
+    assert abs(m_is["excess_return_pct"] - (-5.0)) < 1e-6
+    assert abs(m_oos["excess_return_pct"] - 5.0) < 1e-6
+
+    # OOS 區間內獨立回撤檢驗：策略在 OOS 由 1.2M -> 1.32M -> 1.5M 單調上升，OOS MDD 必須為 0.0%！
+    # 而基準在 OOS 第一天由前日 1.25M 跌到 1.20M (-4.0%)，OOS 基準 MDD 必須精準抓到 -4.0%！
+    assert abs(m_is["mdd_pct"] - (-20.0)) < 1e-6
+    assert abs(m_oos["mdd_pct"] - 0.0) < 1e-6
+    assert abs(m_oos["benchmark_mdd_pct"] - (-4.0)) < 1e-6
+
+    # 資金曲線圖 HTML 需正確輸出自訂基準名稱與 OOS 切分標記
+    eq_html = build_equity_html(eq_df, benchmark_label="0050 買進持有", oos_split_date="2025-01-01")
+    assert "0050 買進持有" in eq_html
+    assert "OOS 樣本外" in eq_html and "2025-01-02" in eq_html
+
+    # 組合回測傳入 0050 benchmark_df 對齊與欄位檢驗
+    bm_0050 = pd.DataFrame(
+        {
+            "date": ["2025-01-01", "2025-01-02", "2025-01-03", "2025-03-15"],
+            "close": [100.0, 102.0, 105.0, 120.0],
+        }
+    )
+    d0 = dt.date(2025, 1, 1)
+    synth_stock = pd.DataFrame(
+        [
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": 100.0 + i * 0.2,
+                "high": 101.0 + i * 0.2,
+                "low": 99.0 + i * 0.2,
+                "close": 100.0 + i * 0.2,
+                "volume": 2_000_000.0,
+            }
+            for i in range(75)
+        ]
+    )
+    port_res = run_portfolio_backtest(
+        {"2330": synth_stock},
+        WBottomConfig(),
+        BacktestConfig(strategy_type="trend"),
+        trend_config=TrendBreakoutConfig(entry_lookback=20, exit_lookback=10),
+        max_positions=3,
+        benchmark_df=bm_0050,
+        benchmark_label="0050 買進持有",
+        oos_split_date="2025-02-01",
+    )
+    assert "benchmark_equity" in port_res["equity_df"].columns
+    assert port_res["portfolio_metrics"]["has_benchmark"] is True
+    assert abs(port_res["portfolio_metrics"]["benchmark_return_pct"] - 20.0) < 1e-6
+    assert "split_metrics" in port_res
+    assert "買進持有(%)" in port_res["per_stock_df"].columns and "策略報酬(%)" in port_res["per_stock_df"].columns
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
     test_failed_breakout_box_reentry_stop()
     print("[PASS] 假突破跌回箱型停損 (-2.5%) 觸發邏輯測試通過")
+    test_p0_benchmark_and_is_oos_split_invariants()
+    print("[PASS] P0 買進持有/0050 對照、IS/OOS 複利與獨立回撤守恆測試通過")
     test_full_market_universe_and_batch_loader()
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
     test_line_bot_notify_formatting_and_config()

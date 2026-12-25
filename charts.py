@@ -985,6 +985,9 @@ _EQUITY_HTML_TEMPLATE = """<!DOCTYPE html>
       priceLineVisible: false,
     });
     eqSeries.setData(DATA.eq);
+    if (DATA.markers && DATA.markers.length > 0) {
+      eqSeries.setMarkers(DATA.markers);
+    }
     chart.timeScale().fitContent();
 
     if (window.ResizeObserver) {
@@ -1012,6 +1015,8 @@ def build_equity_html(
     equity_df: pd.DataFrame,
     title: str = "策略資金曲線與回撤",
     chart_height: int = 290,
+    benchmark_label: str = "買進持有",
+    oos_split_date: Optional[str] = None,
 ) -> str:
     """建構手機友善 TradingView Lightweight Charts 資金淨值與回撤圖 HTML。"""
     if equity_df is None or equity_df.empty:
@@ -1034,17 +1039,39 @@ def build_equity_html(
             if bv is not None:
                 bm_data.append({"time": d, "value": bv})
 
+    markers = []
+    has_oos_marker = False
+    if oos_split_date and len(eq_data) >= 2:
+        has_is_part = any(pt["time"] < oos_split_date for pt in eq_data)
+        oos_pts = [pt["time"] for pt in eq_data if pt["time"] >= oos_split_date]
+        if has_is_part and oos_pts:
+            has_oos_marker = True
+            markers.append(
+                {
+                    "time": oos_pts[0],
+                    "position": "aboveBar",
+                    "color": "#7c3aed",
+                    "shape": "arrowDown",
+                    "text": f"OOS 樣本外 ({oos_split_date[:7]}~)",
+                }
+            )
+
     payload = {
         "eq": eq_data,
         "bm": bm_data,
         "dd": dd_data,
+        "markers": markers,
         "chartHeight": chart_height,
     }
     bm_legend = (
-        '<span class="lg-item"><span class="lg-dot" style="background:#94a3b8;"></span>買進持有</span>'
+        f'<span class="lg-item"><span class="lg-dot" style="background:#94a3b8;"></span>{html.escape(benchmark_label)}</span>'
         if bm_data
         else ""
     )
+    if has_oos_marker:
+        bm_legend += (
+            f'<span class="lg-item"><span class="lg-dot" style="background:#7c3aed;"></span>OOS切分 ({html.escape(oos_split_date)})</span>'
+        )
 
     return (
         _EQUITY_HTML_TEMPLATE.replace("__TITLE__", html.escape(title))
@@ -1093,10 +1120,14 @@ def render_equity_chart(
     equity_df: pd.DataFrame,
     title: str = "策略資金曲線與回撤",
     chart_height: int = 290,
+    benchmark_label: str = "買進持有",
+    oos_split_date: Optional[str] = None,
 ) -> None:
     html_str = build_equity_html(
         equity_df=equity_df,
         title=title,
         chart_height=chart_height,
+        benchmark_label=benchmark_label,
+        oos_split_date=oos_split_date,
     )
     components.html(html_str, height=chart_height + 64, scrolling=False)

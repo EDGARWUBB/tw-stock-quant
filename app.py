@@ -11,6 +11,8 @@ import pandas as pd
 import streamlit as st
 
 from backtester import (
+    DEFAULT_OOS_SPLIT_DATE,
+    MIN_RELIABLE_SAMPLE_SIZE,
     BacktestConfig,
     TradeRecord,
     run_portfolio_backtest,
@@ -86,6 +88,15 @@ st.markdown(
         font-weight: 700;
         line-height: 1.2;
     }
+    .kpi-sub {
+        font-size: 0.68rem;
+        opacity: 0.68;
+        margin-top: 2px;
+        line-height: 1.15;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     .pos-val { color: #ef4444; }
     .neg-val { color: #10b981; }
     .trade-pill {
@@ -96,6 +107,24 @@ st.markdown(
         font-size: 0.82rem;
         line-height: 1.45;
         margin: 2px 0 4px 0;
+    }
+    .oos-pill {
+        background: rgba(124, 58, 237, 0.06);
+        border-left: 3px solid #7c3aed;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 0.78rem;
+        line-height: 1.5;
+        margin: 4px 0;
+    }
+    .warn-pill {
+        background: rgba(245, 158, 11, 0.09);
+        border-left: 3px solid #f59e0b;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 0.76rem;
+        line-height: 1.45;
+        margin: 4px 0;
     }
     .scan-pill {
         background: rgba(16, 185, 129, 0.09);
@@ -113,15 +142,59 @@ st.markdown(
 
 def render_kpi_grid(items: List[tuple]):
     cards_html = []
-    for label, val_str, tone in items:
+    for item in items:
+        label, val_str, tone = item[0], item[1], item[2]
+        sub_str = item[3] if len(item) > 3 else ""
         cls = "pos-val" if tone == "pos" else ("neg-val" if tone == "neg" else "")
+        sub_html = f'<div class="kpi-sub">{sub_str}</div>' if sub_str else ""
         cards_html.append(
             f'<div class="kpi-card">'
             f'<div class="kpi-label">{label}</div>'
             f'<div class="kpi-val {cls}">{val_str}</div>'
+            f"{sub_html}"
             f"</div>"
         )
     st.markdown(f'<div class="kpi-grid">{"".join(cards_html)}</div>', unsafe_allow_html=True)
+
+
+def _tone_sign(val: float) -> str:
+    return "pos" if val > 0 else ("neg" if val < 0 else "")
+
+
+def build_split_comparison_df(
+    split_metrics: Dict[str, Dict],
+    bm_col_name: str = "買進持有",
+) -> pd.DataFrame:
+    """將樣本外 (OOS)、樣本內 (IS) 與全區間績效整理為直觀對照表（預設樣本外置頂）。"""
+    rows = []
+    segments = [
+        ("🔬 樣本外 (OOS)", split_metrics.get("oos", {})),
+        ("🧪 樣本內 (IS)", split_metrics.get("is", {})),
+        ("📊 全區間合計", split_metrics.get("full", {})),
+    ]
+    for seg_label, seg in segments:
+        if not seg:
+            continue
+        has_data = bool(seg.get("has_data", True))
+        n_tr = int(seg.get("total_trades", 0))
+        sample_flag = " ⚠️" if (0 <= n_tr < MIN_RELIABLE_SAMPLE_SIZE) else ""
+        has_bm = bool(seg.get("has_benchmark", False)) and has_data
+        rows.append(
+            {
+                "分段": seg_label,
+                "期間": seg.get("date_range", "—"),
+                "筆數": f"{n_tr}筆{sample_flag}" if has_data else "0筆",
+                "策略報酬": f"{seg.get('total_return_pct', 0.0):+.1f}%" if has_data else "—",
+                bm_col_name: f"{seg.get('benchmark_return_pct', 0.0):+.1f}%" if has_bm else "—",
+                "超額報酬": f"{seg.get('excess_return_pct', 0.0):+.1f}%" if has_bm else "—",
+                "年化": f"{seg.get('cagr_pct', 0.0):+.1f}%" if has_data else "—",
+                "MDD": f"{seg.get('mdd_pct', 0.0):.1f}%" if has_data else "—",
+                "勝率": f"{seg.get('win_rate_pct', 0.0):.1f}%" if n_tr > 0 else "—",
+                "賺賠比(PF)": f"{seg.get('profit_factor', 0.0):.2f}" if n_tr > 0 else "—",
+                "單筆期望": f"{seg.get('expectancy_pct', 0.0):+.2f}%" if n_tr > 0 else "—",
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 # ---------------- 頂部極簡導覽列：品牌 + 策略切換 + 浮動設定鈕 ----------------
@@ -186,9 +259,19 @@ with h_c3:
         with st.expander("📅 回測區間 & 帳務設定", expanded=False):
             dc1, dc2 = st.columns(2)
             with dc1:
-                start_date_val = st.date_input("起始", value=dt.date(2021, 1, 1), min_value=dt.date(2012, 1, 1))
+                start_date_val = st.date_input(
+                    "起始（含2018/2020/2022空頭）",
+                    value=dt.date(2018, 1, 1),
+                    min_value=dt.date(2012, 1, 1),
+                )
             with dc2:
                 end_date_val = st.date_input("結束", value=dt.date.today())
+            oos_split_val = st.date_input(
+                "🔬 樣本外 (OOS) 切分日",
+                value=dt.date.fromisoformat(DEFAULT_OOS_SPLIT_DATE),
+                min_value=dt.date(2014, 1, 1),
+                help="切分日前為樣本內 (IS 參數開發期)，切分日(含)後為樣本外 (OOS 盲測驗證期)。",
+            )
             initial_capital = st.number_input("初始資金", 100_000, 100_000_000, 1_000_000, 100_000)
             fee_discount = st.number_input("手續費折數", 0.10, 1.00, 0.28, 0.02)
 
@@ -253,6 +336,7 @@ bt_cfg = BacktestConfig(
 
 start_str = start_date_val.isoformat()
 end_str = end_date_val.isoformat()
+oos_split_str = oos_split_val.isoformat()
 default_pool_str = ", ".join(DEFAULT_STOCK_POOL.keys())
 
 market_bull_map, market_latest = load_market_regime(
@@ -306,8 +390,12 @@ with tab1:
                 bt_cfg,
                 trend_config=trend_cfg,
                 market_bull_map=market_bull_map,
+                oos_split_date=oos_split_str,
             )
             m = res["metrics"]
+            sp_single = res["split_metrics"]
+            m_oos = sp_single["oos"]
+            m_is = sp_single["is"]
             trades_list: List[TradeRecord] = res["trades"]
 
             # 精簡焦點選單
@@ -411,21 +499,92 @@ with tab1:
             if pill_html:
                 st.markdown(f'<div class="trade-pill">{pill_html}</div>', unsafe_allow_html=True)
 
-            # 緊湊 3x2 KPI 卡片
+            # 緊湊 3x2 KPI 卡片：直接並列「買進持有對照、超額報酬與樣本外 OOS」，避免單看策略正報酬誤判
+            oos_ret_str = f"{m_oos['total_return_pct']:+.1f}%" if m_oos.get("has_data") else "—"
+            oos_sub_str = (
+                f"PF {m_oos['profit_factor']:.2f} · {m_oos['total_trades']}筆"
+                if m_oos.get("has_data")
+                else "無OOS區間"
+            )
             render_kpi_grid(
                 [
-                    ("總報酬", f"{m['total_return_pct']:+.1f}%", "pos" if m["total_return_pct"] > 0 else ("neg" if m["total_return_pct"] < 0 else "")),
-                    ("年化", f"{m['cagr_pct']:+.1f}%", "pos" if m["cagr_pct"] > 0 else ("neg" if m["cagr_pct"] < 0 else "")),
-                    ("勝率", f"{m['win_rate_pct']:.0f}%", ""),
-                    ("賺賠比", f"{m['profit_factor']:.2f}", ""),
-                    ("MDD", f"{m['mdd_pct']:.1f}%", "neg" if m["mdd_pct"] < -15 else ""),
-                    ("筆數", f"{m['total_trades']}筆", ""),
+                    (
+                        "策略總報酬",
+                        f"{m['total_return_pct']:+.1f}%",
+                        _tone_sign(m["total_return_pct"]),
+                        f"年化 {m['cagr_pct']:+.1f}%",
+                    ),
+                    (
+                        "同股買進持有",
+                        f"{m['benchmark_return_pct']:+.1f}%",
+                        _tone_sign(m["benchmark_return_pct"]),
+                        f"超額 {m['excess_return_pct']:+.1f}%",
+                    ),
+                    (
+                        f"樣本外 ({oos_split_str[:4]}~)",
+                        oos_ret_str,
+                        _tone_sign(m_oos["total_return_pct"]) if m_oos.get("has_data") else "",
+                        oos_sub_str,
+                    ),
+                    (
+                        "勝率 / 總筆數",
+                        f"{m['win_rate_pct']:.0f}%",
+                        "",
+                        f"OOS {m_oos['win_rate_pct']:.0f}% · 共{m['total_trades']}筆",
+                    ),
+                    (
+                        "賺賠比 (PF)",
+                        f"{m['profit_factor']:.2f}",
+                        "",
+                        f"單筆期望 {m['expectancy_pct']:+.2f}%",
+                    ),
+                    (
+                        "最大回撤 MDD",
+                        f"{m['mdd_pct']:.1f}%",
+                        "neg" if m["mdd_pct"] < -15 else "",
+                        f"買進持有 {m['benchmark_mdd_pct']:.1f}%",
+                    ),
                 ]
             )
 
-            # 次要資訊全部預設收合，不再拉長頁面
-            with st.expander("📈 資金曲線", expanded=False):
-                render_equity_chart(res["equity_df"], title=f"{get_display_label(target_code)} 資金淨值")
+            # 預設直接顯示 IS vs OOS 分段摘要與樣本數檢驗（不藏在收合選單）
+            oos_line = (
+                f"🔬 <b>樣本外 OOS</b> ({oos_split_str}~)：<b>{m_oos['total_trades']} 筆</b> ｜ "
+                f"策略 <b>{m_oos['total_return_pct']:+.1f}%</b> vs 買進持有 <b>{m_oos['benchmark_return_pct']:+.1f}%</b> ｜ "
+                f"勝率 <b>{m_oos['win_rate_pct']:.0f}%</b> ｜ PF <b>{m_oos['profit_factor']:.2f}</b>"
+                if m_oos.get("has_data")
+                else f"🔬 <b>樣本外 OOS</b> ({oos_split_str}~)：目前回測區間未涵蓋此日期"
+            )
+            is_line = (
+                f"🧪 <b>樣本內 IS</b> (~{oos_split_str})：<b>{m_is['total_trades']} 筆</b> ｜ "
+                f"策略 <b>{m_is['total_return_pct']:+.1f}%</b> vs 買進持有 <b>{m_is['benchmark_return_pct']:+.1f}%</b> ｜ "
+                f"勝率 <b>{m_is['win_rate_pct']:.0f}%</b> ｜ PF <b>{m_is['profit_factor']:.2f}</b>"
+                if m_is.get("has_data")
+                else f"🧪 <b>樣本內 IS</b> (~{oos_split_str})：目前回測區間未涵蓋此日期"
+            )
+            st.markdown(f'<div class="oos-pill">{oos_line}<br/>{is_line}</div>', unsafe_allow_html=True)
+
+            if m["total_trades"] < MIN_RELIABLE_SAMPLE_SIZE or m_oos.get("total_trades", 0) < MIN_RELIABLE_SAMPLE_SIZE:
+                st.markdown(
+                    f'<div class="warn-pill">⚠️ <b>樣本數不足提醒</b>：單股總交易僅 <b>{m["total_trades"]} 筆</b>'
+                    f'（樣本外 <b>{m_oos.get("total_trades", 0)} 筆</b>，低於 {MIN_RELIABLE_SAMPLE_SIZE} 筆統計門檻），'
+                    f'易受單一標的大波段影響；評估策略真實邊際優勢請看「🗂️ 統計」多檔組合樣本外表現。</div>',
+                    unsafe_allow_html=True,
+                )
+
+            # 次要資訊預設收合，保持首屏精練
+            with st.expander("📈 資金曲線（含買進持有對照 & IS/OOS 分段表）", expanded=False):
+                render_equity_chart(
+                    res["equity_df"],
+                    title=f"{get_display_label(target_code)} 策略淨值 vs 買進持有",
+                    benchmark_label=f"{target_code} 買進持有",
+                    oos_split_date=oos_split_str,
+                )
+                st.dataframe(
+                    build_split_comparison_df(sp_single, bm_col_name=f"{target_code} B&H"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
             with st.expander(f"📋 交易明細 ({len(trades_list)} 筆)", expanded=False):
                 if not trades_list:
@@ -629,9 +788,18 @@ with tab3:
             start_date=start_str,
             end_date=end_str,
             chunk_size=75,
-            progress_callback=lambda p, msg: prog.progress(min(max(p, 0.02), 0.94), text=msg),
+            progress_callback=lambda p, msg: prog.progress(min(max(p, 0.02), 0.92), text=msg),
         )
-        prog.progress(0.96, text="模擬交易中...")
+        prog.progress(0.94, text="載入 0050 基準指數...")
+        bm_df_bt = stock_dfs_bt.get("0050", pd.DataFrame())
+        bm_label_bt = "0050 買進持有"
+        if bm_df_bt is None or bm_df_bt.empty:
+            bm_df_bt = load_stock_data("0050", start_date=start_str, end_date=end_str)
+        if bm_df_bt is None or bm_df_bt.empty:
+            bm_df_bt = load_stock_data("^TWII", start_date=start_str, end_date=end_str)
+            bm_label_bt = "加權指數 B&H"
+
+        prog.progress(0.97, text="模擬組合交易與 IS/OOS 分段...")
         st.session_state["port_res"] = run_portfolio_backtest(
             stock_dfs_bt,
             w_cfg,
@@ -639,49 +807,152 @@ with tab3:
             trend_config=trend_cfg,
             max_positions=max_positions,
             market_bull_map=market_bull_map,
+            benchmark_df=bm_df_bt,
+            benchmark_label=bm_label_bt,
+            oos_split_date=oos_split_str,
         )
         prog.empty()
         st.session_state["port_strat"] = strategy_type
         st.session_state["port_cnt"] = len(stock_dfs_bt)
+        st.session_state["port_max_pos"] = max_positions
 
     if "port_res" in st.session_state and st.session_state.get("port_strat") == strategy_type:
         pres = st.session_state["port_res"]
         sm = pres["all_sample_metrics"]
         pm = pres["portfolio_metrics"]
+        sp_port = pres["split_metrics"]
+        pm_oos = sp_port["oos"]
+        bm_label_disp = pres.get("benchmark_label", "0050 買進持有")
+        bm_short_col = "0050 B&H" if "0050" in bm_label_disp else "大盤 B&H"
+        used_max_pos = st.session_state.get("port_max_pos", max_positions)
+        split_used = sp_port.get("split_date", oos_split_str)
 
+        oos_port_ret = f"{pm_oos['total_return_pct']:+.1f}%" if pm_oos.get("has_data") else "—"
+        oos_port_sub = (
+            f"OOS PF {pm_oos['profit_factor']:.2f} · {pm_oos['total_trades']}筆"
+            if pm_oos.get("has_data")
+            else "無OOS區間"
+        )
+
+        # 所有主指標統一採用「實際組合執行交易 (pm)」口徑，不再混用未買進的全池重疊樣本
         render_kpi_grid(
             [
-                ("組合報酬", f"{pm['total_return_pct']:+.1f}%", "pos" if pm["total_return_pct"] > 0 else "neg"),
-                ("年化", f"{pm['cagr_pct']:+.1f}%", "pos" if pm["cagr_pct"] > 0 else "neg"),
-                ("MDD", f"{pm['mdd_pct']:.1f}%", "neg" if pm["mdd_pct"] < -15 else ""),
-                ("總樣本", f"{sm['total_trades']}筆", ""),
-                ("平均勝率", f"{sm['win_rate_pct']:.0f}%", ""),
-                ("PF / 期望", f"{sm['profit_factor']:.2f} / {sm['expectancy_pct']:+.1f}%", ""),
+                (
+                    "組合總報酬",
+                    f"{pm['total_return_pct']:+.1f}%",
+                    _tone_sign(pm["total_return_pct"]),
+                    f"年化 {pm['cagr_pct']:+.1f}%",
+                ),
+                (
+                    bm_label_disp,
+                    f"{pm['benchmark_return_pct']:+.1f}%",
+                    _tone_sign(pm["benchmark_return_pct"]),
+                    f"超額 {pm['excess_return_pct']:+.1f}%",
+                ),
+                (
+                    f"樣本外 ({split_used[:4]}~)",
+                    oos_port_ret,
+                    _tone_sign(pm_oos["total_return_pct"]) if pm_oos.get("has_data") else "",
+                    oos_port_sub,
+                ),
+                (
+                    "組合 MDD",
+                    f"{pm['mdd_pct']:.1f}%",
+                    "neg" if pm["mdd_pct"] < -15 else "",
+                    f"{bm_short_col} {pm['benchmark_mdd_pct']:.1f}%",
+                ),
+                (
+                    "組合執行勝率",
+                    f"{pm['win_rate_pct']:.0f}%",
+                    "",
+                    f"實買 {pm['total_trades']}/{sm['total_trades']} 筆",
+                ),
+                (
+                    "組合 PF / 期望",
+                    f"{pm['profit_factor']:.2f}",
+                    "",
+                    f"期望 {pm['expectancy_pct']:+.2f}%",
+                ),
             ]
+        )
+
+        # 網站預設直接顯示「樣本外 OOS vs 樣本內 IS vs 0050」對照表（樣本外置頂）
+        st.dataframe(
+            build_split_comparison_df(sp_port, bm_col_name=bm_short_col),
+            use_container_width=True,
+            hide_index=True,
         )
 
         if not pres["equity_df"].empty:
             render_equity_chart(
                 pres["equity_df"],
-                title=f"組合淨值 ({st.session_state.get('port_cnt', 0)} 檔 / 上限 {max_positions} 檔)",
-                chart_height=270,
+                title=f"組合淨值 vs {bm_label_disp} ({st.session_state.get('port_cnt', 0)} 檔 / 持倉上限 {used_max_pos} 檔)",
+                chart_height=280,
+                benchmark_label=bm_label_disp,
+                oos_split_date=split_used,
             )
 
-        with st.expander("🏆 個股表現排行", expanded=False):
+        skipped_full = max(0, sm["total_trades"] - pm["total_trades"])
+        sample_warn_part = (
+            f"⚠️ <b>樣本外執行筆數僅 {pm_oos.get('total_trades', 0)} 筆（&lt;{MIN_RELIABLE_SAMPLE_SIZE} 筆）</b>，統計誤差仍大；"
+            if pm_oos.get("total_trades", 0) < MIN_RELIABLE_SAMPLE_SIZE
+            else f"✅ 樣本外已執行 <b>{pm_oos.get('total_trades', 0)} 筆</b>（≥{MIN_RELIABLE_SAMPLE_SIZE} 筆）；"
+        )
+        w_note_part = (
+            "<br/>📐 <b>策略特性提醒</b>：W 底預設啟用等幅滿足點停利，會截斷右尾大波段贏家，長期期望值與 PF 通常弱於讓獲利奔跑的箱型突破。"
+            if strategy_type == "w_bottom"
+            else ""
+        )
+        st.markdown(
+            f'<div class="warn-pill">{sample_warn_part}'
+            f'上方指標均以「固定初始資金、最多同時持倉 <b>{used_max_pos} 檔</b>」實際買進部位計算'
+            f'（全池共觸發 {sm["total_trades"]} 筆，滿倉略過 {skipped_full} 筆；全池重疊未限倉 PF 為 {sm["profit_factor"]:.2f}）。<br/>'
+            f'📌 <b>存活者偏誤提醒</b>：精選 42 檔與全市場活躍股皆由當前在市名單篩選（免費資料源不含歷史下市／踢出成分股），回測天生偏樂觀，實盤評估請以<b>樣本外 (OOS)</b> 為準。'
+            f"{w_note_part}</div>",
+            unsafe_allow_html=True,
+        )
+
+        with st.expander("🏆 個股表現排行（含個股買進持有對照）", expanded=False):
             st.dataframe(pres["per_stock_df"], use_container_width=True, hide_index=True)
 
+        port_tr_df = trades_to_dataframe(pres["portfolio_trades"], compact_mobile=True)
         all_tr_df = trades_to_dataframe(pres["all_trades"], compact_mobile=True)
         if not all_tr_df.empty:
-            with st.expander(f"📜 全部交易明細 ({len(all_tr_df)} 筆) & 匯出 CSV", expanded=False):
-                st.dataframe(all_tr_df, use_container_width=True, hide_index=True)
-                full_csv = (
-                    trades_to_dataframe(pres["all_trades"], compact_mobile=False)
-                    .to_csv(index=False)
-                    .encode("utf-8-sig")
+            with st.expander(
+                f"📜 交易明細（組合實買 {len(port_tr_df)} 筆 / 全池訊號 {len(all_tr_df)} 筆）& 匯出 CSV",
+                expanded=False,
+            ):
+                tr_tab1, tr_tab2 = st.tabs(
+                    [f"💼 組合實際執行 ({len(port_tr_df)} 筆)", f"🌐 全池所有訊號 ({len(all_tr_df)} 筆)"]
                 )
-                st.download_button(
-                    "📥 匯出 CSV",
-                    data=full_csv,
-                    file_name=f"tw_quant_{strategy_type}_{start_str}_{end_str}.csv",
-                    mime="text/csv",
-                )
+                with tr_tab1:
+                    if port_tr_df.empty:
+                        st.caption("無組合執行交易")
+                    else:
+                        st.dataframe(port_tr_df, use_container_width=True, hide_index=True)
+                        port_csv = (
+                            trades_to_dataframe(pres["portfolio_trades"], compact_mobile=False)
+                            .to_csv(index=False)
+                            .encode("utf-8-sig")
+                        )
+                        st.download_button(
+                            "📥 匯出組合實買明細 CSV",
+                            data=port_csv,
+                            file_name=f"tw_quant_portfolio_{strategy_type}_{start_str}_{end_str}.csv",
+                            mime="text/csv",
+                            key="dl_port_csv",
+                        )
+                with tr_tab2:
+                    st.dataframe(all_tr_df, use_container_width=True, hide_index=True)
+                    full_csv = (
+                        trades_to_dataframe(pres["all_trades"], compact_mobile=False)
+                        .to_csv(index=False)
+                        .encode("utf-8-sig")
+                    )
+                    st.download_button(
+                        "📥 匯出全池訊號明細 CSV",
+                        data=full_csv,
+                        file_name=f"tw_quant_all_signals_{strategy_type}_{start_str}_{end_str}.csv",
+                        mime="text/csv",
+                        key="dl_all_csv",
+                    )

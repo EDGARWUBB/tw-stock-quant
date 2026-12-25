@@ -152,22 +152,92 @@ def _resolve_sell_execution(
     )
 
 
+DEFAULT_OOS_SPLIT_DATE = "2025-01-01"
+MIN_RELIABLE_SAMPLE_SIZE = 30
+
+
+def _compute_benchmark_stats(
+    equity_df: Optional[pd.DataFrame],
+    years: float,
+    base_bm_equity: Optional[float] = None,
+) -> Dict[str, float]:
+    """從 equity_df['benchmark_equity'] 計算基準買進持有報酬、年化與最大回撤。"""
+    empty_bm = {
+        "has_benchmark": False,
+        "benchmark_return_pct": 0.0,
+        "benchmark_cagr_pct": 0.0,
+        "benchmark_mdd_pct": 0.0,
+    }
+    if (
+        equity_df is None
+        or equity_df.empty
+        or "benchmark_equity" not in equity_df.columns
+    ):
+        return empty_bm
+
+    bm_vals = (
+        pd.to_numeric(equity_df["benchmark_equity"], errors="coerce")
+        .dropna()
+        .to_numpy(dtype=float)
+    )
+    bm_vals = bm_vals[bm_vals > 0]
+    if len(bm_vals) == 0:
+        return empty_bm
+
+    bm_start = float(base_bm_equity) if (base_bm_equity is not None and base_bm_equity > 0) else float(bm_vals[0])
+    bm_end = float(bm_vals[-1])
+    if bm_start <= 0:
+        return empty_bm
+
+    bm_ret = (bm_end - bm_start) / bm_start * 100.0
+    if bm_end > 0 and years >= 0.1:
+        bm_cagr = ((bm_end / bm_start) ** (1.0 / years) - 1.0) * 100.0
+    else:
+        bm_cagr = bm_ret
+
+    dd_track = (
+        np.concatenate(([bm_start], bm_vals))
+        if (base_bm_equity is not None and base_bm_equity > 0)
+        else bm_vals
+    )
+    bm_peak = np.maximum.accumulate(dd_track)
+    bm_mdd = float(((dd_track - bm_peak) / bm_peak * 100.0).min())
+
+    return {
+        "has_benchmark": True,
+        "benchmark_return_pct": round(bm_ret, 2),
+        "benchmark_cagr_pct": round(bm_cagr, 2),
+        "benchmark_mdd_pct": round(bm_mdd, 2),
+    }
+
+
 def _compute_summary_metrics(
     trades: List[TradeRecord],
     equity_df: pd.DataFrame,
     initial_capital: float,
+    recompute_drawdown: bool = False,
+    base_bm_equity: Optional[float] = None,
 ) -> Dict[str, float]:
     n_trades = len(trades)
+    years = 0.0
     if equity_df is not None and not equity_df.empty:
-        final_equity = float(equity_df["equity"].iloc[-1])
-        total_return_pct = (final_equity - initial_capital) / initial_capital * 100.0
-        mdd_pct = float(equity_df["drawdown_pct"].min())
+        eq_arr = pd.to_numeric(equity_df["equity"], errors="coerce").dropna().to_numpy(dtype=float)
+        final_equity = float(eq_arr[-1]) if len(eq_arr) > 0 else initial_capital
+        base_cap = initial_capital if initial_capital > 0 else 1.0
+        total_return_pct = (final_equity - base_cap) / base_cap * 100.0
+
+        if recompute_drawdown or "drawdown_pct" not in equity_df.columns:
+            dd_arr = np.concatenate(([base_cap], eq_arr)) if len(eq_arr) > 0 else np.array([base_cap])
+            eq_peak = np.maximum.accumulate(dd_arr)
+            mdd_pct = float(((dd_arr - eq_peak) / eq_peak * 100.0).min())
+        else:
+            mdd_pct = float(equity_df["drawdown_pct"].min())
 
         d0 = pd.to_datetime(equity_df["date"].iloc[0])
         d1 = pd.to_datetime(equity_df["date"].iloc[-1])
         years = max((d1 - d0).days / 365.25, 1 / 365.25)
-        if final_equity > 0 and years >= 0.1:
-            cagr_pct = ((final_equity / initial_capital) ** (1.0 / years) - 1.0) * 100.0
+        if final_equity > 0 and base_cap > 0 and years >= 0.1:
+            cagr_pct = ((final_equity / base_cap) ** (1.0 / years) - 1.0) * 100.0
         else:
             cagr_pct = total_return_pct
     else:
@@ -175,6 +245,13 @@ def _compute_summary_metrics(
         total_return_pct = 0.0
         mdd_pct = 0.0
         cagr_pct = 0.0
+
+    bm_stats = _compute_benchmark_stats(equity_df, years, base_bm_equity=base_bm_equity)
+    excess_ret = (
+        round(total_return_pct - bm_stats["benchmark_return_pct"], 2)
+        if bm_stats["has_benchmark"]
+        else 0.0
+    )
 
     if n_trades == 0:
         return {
@@ -189,6 +266,9 @@ def _compute_summary_metrics(
             "cagr_pct": round(cagr_pct, 2),
             "mdd_pct": round(mdd_pct, 2),
             "final_equity": round(final_equity, 0),
+            "low_sample": True,
+            **bm_stats,
+            "excess_return_pct": excess_ret,
         }
 
     rets = np.array([t.net_return_pct for t in trades], dtype=float)
@@ -216,6 +296,93 @@ def _compute_summary_metrics(
         "cagr_pct": round(cagr_pct, 2),
         "mdd_pct": round(mdd_pct, 2),
         "final_equity": round(final_equity, 0),
+        "low_sample": n_trades < MIN_RELIABLE_SAMPLE_SIZE,
+        **bm_stats,
+        "excess_return_pct": excess_ret,
+    }
+
+
+def compute_period_split_metrics(
+    trades: List[TradeRecord],
+    equity_df: pd.DataFrame,
+    initial_capital: float,
+    split_date: str = DEFAULT_OOS_SPLIT_DATE,
+) -> Dict[str, Dict]:
+    """
+    將回測結果切分為「樣本內 (IS: < split_date)」與「樣本外 (OOS: >= split_date)」：
+    - 交易歸屬依「進場日 (entry_date)」嚴格切分，無未來資訊洩漏且筆數完全加總守恆。
+    - 區間報酬與回撤以切分點前一日收盤淨值為基準獨立重算，滿足 (1 + R_IS) * (1 + R_OOS) = (1 + R_Full)。
+    """
+    full_m = _compute_summary_metrics(trades, equity_df, initial_capital)
+    full_range = (
+        f"{equity_df['date'].iloc[0]} ~ {equity_df['date'].iloc[-1]}"
+        if (equity_df is not None and not equity_df.empty)
+        else "無資料"
+    )
+    full_m["date_range"] = full_range
+    full_m["has_data"] = bool(equity_df is not None and not equity_df.empty)
+
+    if equity_df is None or equity_df.empty:
+        empty_seg = dict(full_m, date_range="無資料", has_data=False)
+        return {"split_date": split_date, "is": empty_seg, "oos": dict(empty_seg), "full": full_m}
+
+    dates_s = equity_df["date"].astype(str)
+    eq_is = equity_df[dates_s < split_date].reset_index(drop=True)
+    eq_oos = equity_df[dates_s >= split_date].reset_index(drop=True)
+
+    trades_is = [t for t in trades if str(t.entry_date) < split_date]
+    trades_oos = [t for t in trades if str(t.entry_date) >= split_date]
+
+    if not eq_is.empty:
+        is_base_bm = (
+            float(eq_is["benchmark_equity"].iloc[0])
+            if "benchmark_equity" in eq_is.columns
+            else None
+        )
+        is_m = _compute_summary_metrics(
+            trades_is,
+            eq_is,
+            initial_capital=initial_capital,
+            recompute_drawdown=True,
+            base_bm_equity=is_base_bm,
+        )
+        is_m["date_range"] = f"{eq_is['date'].iloc[0]} ~ {eq_is['date'].iloc[-1]}"
+        is_m["has_data"] = True
+    else:
+        is_m = _compute_summary_metrics([], pd.DataFrame(), initial_capital)
+        is_m["date_range"] = f"< {split_date} (無區間資料)"
+        is_m["has_data"] = False
+
+    if not eq_oos.empty:
+        oos_base_cap = (
+            float(eq_is["equity"].iloc[-1]) if not eq_is.empty else initial_capital
+        )
+        oos_base_bm: Optional[float] = None
+        if "benchmark_equity" in equity_df.columns:
+            oos_base_bm = (
+                float(eq_is["benchmark_equity"].iloc[-1])
+                if not eq_is.empty
+                else float(eq_oos["benchmark_equity"].iloc[0])
+            )
+        oos_m = _compute_summary_metrics(
+            trades_oos,
+            eq_oos,
+            initial_capital=oos_base_cap,
+            recompute_drawdown=True,
+            base_bm_equity=oos_base_bm,
+        )
+        oos_m["date_range"] = f"{eq_oos['date'].iloc[0]} ~ {eq_oos['date'].iloc[-1]}"
+        oos_m["has_data"] = True
+    else:
+        oos_m = _compute_summary_metrics([], pd.DataFrame(), initial_capital)
+        oos_m["date_range"] = f">= {split_date} (無區間資料)"
+        oos_m["has_data"] = False
+
+    return {
+        "split_date": split_date,
+        "is": is_m,
+        "oos": oos_m,
+        "full": full_m,
     }
 
 
@@ -226,6 +393,7 @@ def simulate_stock_trades(
     bt_config: BacktestConfig,
     trend_config: Optional[TrendBreakoutConfig] = None,
     market_bull_map: Optional[Dict[str, bool]] = None,
+    oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
 ) -> Dict:
     """對單一檔台股執行指定純做多策略（順勢突破 或 W底突破）回測。"""
     clean_code = normalize_code(code)
@@ -233,6 +401,7 @@ def simulate_stock_trades(
     t_cfg = trend_config or TrendBreakoutConfig()
 
     if df is None or df.empty:
+        empty_eq = pd.DataFrame()
         return {
             "code": clean_code,
             "name": name,
@@ -245,8 +414,11 @@ def simulate_stock_trades(
             "indicator_df": pd.DataFrame(),
             "pending_latest_signals": [],
             "skipped_limit_up": 0,
-            "equity_df": pd.DataFrame(),
-            "metrics": _compute_summary_metrics([], pd.DataFrame(), bt_config.initial_capital),
+            "equity_df": empty_eq,
+            "metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
+            "split_metrics": compute_period_split_metrics(
+                [], empty_eq, bt_config.initial_capital, split_date=oos_split_date
+            ),
         }
 
     dates = df["date"].astype(str).to_numpy()
@@ -560,6 +732,9 @@ def simulate_stock_trades(
     )
 
     metrics = _compute_summary_metrics(trades, equity_df, bt_config.initial_capital)
+    split_metrics = compute_period_split_metrics(
+        trades, equity_df, bt_config.initial_capital, split_date=oos_split_date
+    )
 
     return {
         "code": clean_code,
@@ -577,6 +752,7 @@ def simulate_stock_trades(
         "skipped_bear_market": skipped_bear_market,
         "equity_df": equity_df,
         "metrics": metrics,
+        "split_metrics": split_metrics,
     }
 
 
@@ -625,6 +801,40 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
     return pd.DataFrame(rows)
 
 
+def _build_aligned_benchmark_equity(
+    sorted_dates: List[str],
+    benchmark_df: Optional[pd.DataFrame],
+    initial_capital: float,
+) -> Optional[np.ndarray]:
+    """將 0050 或加權指數日 K 對齊至組合交易日序列，換算為同初始資金的買進持有淨值曲線。"""
+    if not sorted_dates or benchmark_df is None or benchmark_df.empty:
+        return None
+    if "date" not in benchmark_df.columns or "close" not in benchmark_df.columns:
+        return None
+
+    bm_clean = (
+        benchmark_df[["date", "close"]]
+        .dropna(subset=["close"])
+        .assign(
+            date=lambda d: d["date"].astype(str),
+            close=lambda d: pd.to_numeric(d["close"], errors="coerce"),
+        )
+        .dropna(subset=["close"])
+    )
+    bm_clean = bm_clean[bm_clean["close"] > 0].drop_duplicates(subset=["date"])
+    if bm_clean.empty:
+        return None
+
+    bm_series = bm_clean.set_index("date")["close"]
+    union_dates = sorted(set(sorted_dates) | set(bm_series.index))
+    aligned = bm_series.reindex(union_dates).ffill().bfill().reindex(sorted_dates)
+    arr = aligned.to_numpy(dtype=float)
+    if len(arr) == 0 or np.isnan(arr[0]) or arr[0] <= 0:
+        return None
+
+    return np.round(initial_capital * (arr / arr[0]), 0)
+
+
 def run_portfolio_backtest(
     stock_dfs: Dict[str, pd.DataFrame],
     w_config: WBottomConfig,
@@ -632,8 +842,11 @@ def run_portfolio_backtest(
     trend_config: Optional[TrendBreakoutConfig] = None,
     max_positions: int = 5,
     market_bull_map: Optional[Dict[str, bool]] = None,
+    benchmark_df: Optional[pd.DataFrame] = None,
+    benchmark_label: str = "0050 買進持有",
+    oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
 ) -> Dict:
-    """多檔股票池批次回測（支援順勢突破與 W 底雙策略 + 大盤季線保護傘）。"""
+    """多檔股票池批次回測（支援順勢突破與 W 底雙策略 + 大盤季線保護傘 + 0050 基準對照 + IS/OOS 分段）。"""
     all_trades: List[TradeRecord] = []
     per_stock_rows = []
     all_dates_set = set()
@@ -648,6 +861,7 @@ def run_portfolio_backtest(
             bt_config,
             trend_config=trend_config,
             market_bull_map=market_bull_map,
+            oos_split_date=oos_split_date,
         )
         st_trades: List[TradeRecord] = res["trades"]
         all_trades.extend(st_trades)
@@ -658,6 +872,8 @@ def run_portfolio_backtest(
             {
                 "標的": f"{res['code']} {res['name']}",
                 "交易數": m["total_trades"],
+                "策略報酬(%)": m["total_return_pct"],
+                "買進持有(%)": m["benchmark_return_pct"],
                 "勝率(%)": m["win_rate_pct"],
                 "單筆期望值(%)": m["expectancy_pct"],
                 "賺賠比": m["profit_factor"],
@@ -671,13 +887,19 @@ def run_portfolio_backtest(
 
     if not sorted_dates:
         empty_eq = pd.DataFrame()
+        empty_split = compute_period_split_metrics(
+            [], empty_eq, bt_config.initial_capital, split_date=oos_split_date
+        )
         return {
             "all_trades": [],
             "portfolio_trades": [],
             "per_stock_df": pd.DataFrame(),
             "equity_df": empty_eq,
+            "benchmark_label": benchmark_label,
             "all_sample_metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
             "portfolio_metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
+            "split_metrics": empty_split,
+            "all_sample_split_metrics": empty_split,
         }
 
     close_lookup: Dict[str, Dict[str, float]] = {}
@@ -739,17 +961,41 @@ def run_portfolio_backtest(
 
     running_peak = np.maximum.accumulate(equity_series)
     dd_series = (equity_series - running_peak) / running_peak * 100.0
-    equity_df = pd.DataFrame(
-        {
-            "date": sorted_dates,
-            "equity": np.round(equity_series, 0),
-            "drawdown_pct": np.round(dd_series, 2),
-        }
+
+    eff_bm_df = benchmark_df
+    eff_bm_label = benchmark_label
+    if (eff_bm_df is None or eff_bm_df.empty) and "0050" in stock_dfs:
+        eff_bm_df = stock_dfs["0050"]
+        eff_bm_label = "0050 買進持有"
+
+    bm_equity_arr = _build_aligned_benchmark_equity(
+        sorted_dates, eff_bm_df, bt_config.initial_capital
     )
+
+    eq_cols: Dict[str, object] = {
+        "date": sorted_dates,
+        "equity": np.round(equity_series, 0),
+        "drawdown_pct": np.round(dd_series, 2),
+    }
+    if bm_equity_arr is not None:
+        eq_cols["benchmark_equity"] = bm_equity_arr
+    equity_df = pd.DataFrame(eq_cols)
 
     all_sample_metrics = _compute_summary_metrics(all_trades, equity_df, bt_config.initial_capital)
     portfolio_metrics = _compute_summary_metrics(
         executed_portfolio_trades, equity_df, bt_config.initial_capital
+    )
+    split_metrics = compute_period_split_metrics(
+        executed_portfolio_trades,
+        equity_df,
+        bt_config.initial_capital,
+        split_date=oos_split_date,
+    )
+    all_sample_split_metrics = compute_period_split_metrics(
+        all_trades,
+        equity_df,
+        bt_config.initial_capital,
+        split_date=oos_split_date,
     )
 
     per_stock_df = pd.DataFrame(per_stock_rows)
@@ -763,6 +1009,9 @@ def run_portfolio_backtest(
         "portfolio_trades": executed_portfolio_trades,
         "per_stock_df": per_stock_df,
         "equity_df": equity_df,
+        "benchmark_label": eff_bm_label,
         "all_sample_metrics": all_sample_metrics,
         "portfolio_metrics": portfolio_metrics,
+        "split_metrics": split_metrics,
+        "all_sample_split_metrics": all_sample_split_metrics,
     }

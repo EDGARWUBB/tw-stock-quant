@@ -206,7 +206,7 @@ def _save_df_to_sqlite(
 
 def load_stock_data(
     code: str,
-    start_date: str = "2020-01-01",
+    start_date: str = "2018-01-01",
     end_date: Optional[str] = None,
     source: str = "yfinance",
     finmind_token: str = "",
@@ -246,7 +246,7 @@ def load_stock_data(
                     if not cached_df.empty:
                         return cached_df
 
-        fetch_start = min(start_date, "2019-01-01")
+        fetch_start = min(start_date, "2018-01-01")
         if src_key == "finmind":
             df, resolved = _fetch_from_finmind(clean_code, fetch_start, today_str, finmind_token)
             if df.empty:
