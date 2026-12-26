@@ -27,6 +27,18 @@ DB_PATH = BASE_DIR / "data" / "stock_cache.db"
 # 統一採用台灣時區 (UTC+8)，避免 Streamlit Cloud (UTC) 與本機跨日不一致
 TW_TZ = dt.timezone(dt.timedelta(hours=8))
 CANONICAL_BACKTEST_START = "2018-01-01"
+# 指標預暖機緩衝（180 日曆日 ≈ 125+ 交易日，確保 MA60、RS60、50~70 日箱型與 W 底轉折於回測首日即完成暖機無 NaN 空窗）
+WARMUP_CALENDAR_DAYS = 180
+CANONICAL_WARMUP_START = "2017-06-01"
+
+
+def compute_warmup_start_date(start_date: str, warmup_days: int = WARMUP_CALENDAR_DAYS) -> str:
+    """往前推算指標預暖機起始日（日曆日），消滅回測起始日前 3.5 個月的冷啟動空手失真。"""
+    try:
+        d = dt.date.fromisoformat(str(start_date)[:10])
+        return (d - dt.timedelta(days=max(0, int(warmup_days)))).isoformat()
+    except ValueError:
+        return start_date
 
 # 跨執行緒 SQLite 讀寫鎖（防止 Streamlit 多分頁／重整同時寫入覆蓋）
 _DB_LOCK = threading.RLock()
@@ -391,8 +403,8 @@ def load_stock_data(
         finally:
             conn.close()
 
-    # 網路抓取置於 DB 鎖之外避免阻塞其他讀取，抓完再加鎖原子寫入
-    fetch_candidates = [start_date, CANONICAL_BACKTEST_START]
+    # 網路抓取置於 DB 鎖之外避免阻塞其他讀取，抓完再加鎖原子寫入（自動涵蓋 2017-06-01 暖機起點）
+    fetch_candidates = [start_date, CANONICAL_WARMUP_START]
     if existing_min:
         fetch_candidates.append(existing_min)
     fetch_start = min(fetch_candidates)
@@ -519,14 +531,14 @@ def batch_load_stock_data(
             progress_callback(1.0, f"全部 {len(result_map)} 檔快取讀取完成！")
         return result_map
 
-    # 若待抓清單中含有核心 42 檔或先前已快取過 2018 長歷史的標的，自動對齊長歷史起點，防止短區間覆寫
-    need_long_history = any(
+    # 若待抓清單中含有核心 42 檔、回測長歷史起點或先前已快取過長歷史的標的，自動對齊 2017-06-01 暖機起點，防止短區間覆寫或首季無暖機
+    need_long_history = (start_date <= "2018-06-01") or any(
         (c in DEFAULT_STOCK_POOL)
         or (c in existing_min_map and existing_min_map[c] < start_date)
         for c in missing_codes
     )
     eff_download_start = (
-        min([start_date, CANONICAL_BACKTEST_START] + [existing_min_map[c] for c in missing_codes if c in existing_min_map])
+        min([start_date, CANONICAL_WARMUP_START] + [existing_min_map[c] for c in missing_codes if c in existing_min_map])
         if need_long_history
         else start_date
     )
@@ -654,8 +666,8 @@ def load_market_regime(
     """
     today_str = get_tw_today().isoformat()
     end_s = end_date or today_str
-    # 往前多抓 170 個日曆日（約 115+ 個交易日），確保起始日當天 MA60 與 RS60 皆已完成暖機無空窗期
-    warm_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=170)).isoformat()
+    # 往前多抓 200 個日曆日（與個股預暖機完全一致，約 135+ 個交易日），確保起始日當天 MA60 與 RS60 皆已完成暖機無空窗期
+    warm_start = compute_warmup_start_date(start_date, WARMUP_CALENDAR_DAYS)
 
     mkt_df = load_stock_data("^TWII", start_date=warm_start, end_date=end_s, force_refresh=force_refresh)
     used_sym = "加權指數 ^TWII"

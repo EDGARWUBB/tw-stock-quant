@@ -15,23 +15,28 @@ from backtester import (
     MIN_RELIABLE_SAMPLE_SIZE,
     BacktestConfig,
     TradeRecord,
+    run_exit_mode_comparison,
     run_parameter_heatmap,
     run_portfolio_backtest,
+    run_pre_registered_showdown,
     simulate_stock_trades,
     trades_to_dataframe,
 )
 from charts import build_parameter_heatmap_html, render_equity_chart, render_kline_chart
 from data_loader import (
     CANONICAL_BACKTEST_START,
+    WARMUP_CALENDAR_DAYS,
     batch_load_stock_data,
+    compute_warmup_start_date,
     get_cache_stamp,
+    get_tw_now,
     get_tw_today,
     load_market_regime,
     load_stock_data,
 )
 from patterns.trend_breakout import TrendBreakoutConfig, compute_trend_indicators
 from patterns.w_bottom import WBottomConfig
-from scanner import scan_daily_signals
+from scanner import evaluate_held_positions, parse_holdings_text, scan_daily_signals
 from stock_universe import (
     DEFAULT_STOCK_POOL,
     get_display_label,
@@ -163,6 +168,27 @@ st.markdown(
         line-height: 1.45;
         margin: 4px 0;
     }
+    .stale-pill {
+        background: rgba(220, 38, 38, 0.10);
+        border: 1.5px solid rgba(220, 38, 38, 0.45);
+        border-left: 4px solid #dc2626;
+        border-radius: 8px;
+        padding: 7px 11px;
+        font-size: 0.80rem;
+        font-weight: 600;
+        line-height: 1.45;
+        margin: 5px 0;
+    }
+    .prov-pill {
+        background: rgba(15, 23, 42, 0.04);
+        border: 1px solid rgba(100, 116, 139, 0.22);
+        border-radius: 7px;
+        padding: 5px 9px;
+        font-size: 0.74rem;
+        line-height: 1.42;
+        margin: 3px 0 5px 0;
+        opacity: 0.90;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -176,12 +202,12 @@ def _get_frozen_defaults() -> Dict[str, Any]:
     return {
         "use_market_filter": True,
         "min_lots": 1000,
-        # 箱型突破預設（綜合高原穩健組：50日 ATR 箱型 + 1.8x 突破量比 + 20日通道出場）
+        # 箱型突破預設（預註冊實務成本合格首選組：50日 ATR 箱型 + 1.5x 突破量比 + 20日通道出場）
         "entry_lookback": 50,
         "box_mode_ui": "📐 ATR 波動正規化 (推薦)",
         "max_box_atr": 6.5,
         "max_box_pct": 15,
-        "vol_mult_trend": 1.8,
+        "vol_mult_trend": 1.5,
         "use_vol_contraction": True,
         "use_rs_filter": True,
         "exit_mode_ui": "📉 M日低點通道 (預設)",
@@ -196,17 +222,19 @@ def _get_frozen_defaults() -> Dict[str, Any]:
         "w_use_target_tp": True,
         "w_target_mult": 1.2,
         "atr_stop_mult_w": 2.0,
-        # 回測區間與帳務（預設 10 萬台幣本金 + 2.8 折零股實戰）
+        # 回測區間與真實台股零股帳務摩擦（預設 10 萬本金 + 2.8 折 + 保守實務 20 元低消 + 零股滑價 0.15%）
         "start_date": dt.date.fromisoformat(CANONICAL_BACKTEST_START),
         "end_date": get_tw_today(),
         "oos_split_date": dt.date.fromisoformat(DEFAULT_OOS_SPLIT_DATE),
         "initial_capital": 100_000,
         "fee_discount": 0.28,
-        # 10萬零股最佳化組合風控（單筆風險 1.25% = 1,250元、最多 4 檔、單檔上限 30% = 3萬、同產業≤2檔）
+        "min_fee_twd": 20,
+        "slippage_pct": 0.15,
+        # 10萬零股預註冊風控合格組（單筆風險 0.75% = 750元、最多 5 檔、單檔上限 25% = 2.5萬、同產業≤2檔）
         "sizing_ui": "🎯 固定風險反推股數 (推薦)",
-        "risk_per_trade": 1.25,
-        "max_positions": 4,
-        "max_position_pct": 30,
+        "risk_per_trade": 0.75,
+        "max_positions": 5,
+        "max_position_pct": 25,
         "max_per_sector": 2,
         "max_bt_stocks": 250,
     }
@@ -256,6 +284,8 @@ def _is_using_frozen_defaults(strategy_type: str) -> bool:
         "oos_split_date",
         "initial_capital",
         "fee_discount",
+        "min_fee_twd",
+        "slippage_pct",
         "sizing_ui",
         "risk_per_trade",
         "max_positions",
@@ -362,41 +392,67 @@ def build_split_comparison_df(
                 "超額報酬": f"{seg.get('excess_return_pct', 0.0):+.1f}%" if has_bm else "—",
                 "年化": f"{seg.get('cagr_pct', 0.0):+.1f}%" if has_data else "—",
                 "MDD": f"{seg.get('mdd_pct', 0.0):.1f}%" if has_data else "—",
+                "Calmar": f"{seg.get('calmar_ratio', 0.0):.2f}" if has_data else "—",
                 "勝率": f"{seg.get('win_rate_pct', 0.0):.1f}%" if n_tr > 0 else "—",
-                "賺賠比(PF)": f"{seg.get('profit_factor', 0.0):.2f}" if n_tr > 0 else "—",
-                "單筆期望": f"{seg.get('expectancy_pct', 0.0):+.2f}%" if n_tr > 0 else "—",
+                "Dollar PF": f"{seg.get('profit_factor', 0.0):.2f}" if n_tr > 0 else "—",
+                "淨值期望": f"{seg.get('portfolio_expectancy_pct', seg.get('expectancy_pct', 0.0)):+.2f}%" if n_tr > 0 else "—",
             }
         )
     return pd.DataFrame(rows)
 
 
-def render_methodology_disclosure(fee_discount: float, slippage_pct: float, market_sym: str) -> None:
-    """公開透明交代所有回測成交時點、漲跌停鎖死、還原權息來源、交易成本拆解、10萬零股實務與參數凍結基準。"""
+def render_data_provenance_banner(latest_data_date: str, market_sym: str) -> None:
+    """明確標示資料截至收盤日、資料來源、前復權與官方原始價校驗機制，並於台股盤中時段提醒勿搶跑未收盤半根K棒。"""
+    now_tw = get_tw_now()
+    is_intraday = (now_tw.weekday() < 5) and ((9, 0) <= (now_tw.hour, now_tw.minute) < (13, 50))
+    intraday_warn = (
+        " ｜ <b style='color:#b45309;'>⏰ 盤中提醒：目前台股尚未收盤，本系統為「T日收盤確認、T+1開盤執行」，請於 14:00 盤後定版再掃描下單！</b>"
+        if is_intraday
+        else ""
+    )
+    d_disp = latest_data_date or "最新收盤日"
+    st.markdown(
+        f'<div class="prov-pill">📅 <b>資料截至</b>：<b>{d_disp}</b> 收盤定版（EOD） ｜ '
+        f'<b>資料源</b>：Yahoo Finance 還原權息日K（前復權，最新日與證交所/櫃買官方原始收盤價交叉校驗）＋ 官方處置股公告 ｜ '
+        f'<b>大盤基準</b>：{market_sym}（含回測前 {WARMUP_CALENDAR_DAYS} 日曆日預暖機）{intraday_warn}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_methodology_disclosure(
+    fee_discount: float,
+    min_fee_twd: float,
+    slippage_pct: float,
+    market_sym: str,
+) -> None:
+    """公開透明交代所有回測成交時點、預暖機、漲跌停鎖死、還原權息校驗、真實最低手續費拆解與參數凍結基準。"""
     one_way_fee_pct = 0.1425 * fee_discount
     round_trip_fee_pct = one_way_fee_pct * 2.0
     round_trip_slip_pct = slippage_pct * 2.0
     total_stock_cost = round_trip_fee_pct + 0.30 + round_trip_slip_pct
     total_etf_cost = round_trip_fee_pct + 0.10 + round_trip_slip_pct
 
-    with st.expander("📖 回測假設、10萬零股實戰須知、交易成本拆解與參數凍結說明", expanded=False):
+    with st.expander("📖 回測假設、10萬零股低消摩擦拆解、預暖機與參數凍結說明", expanded=False):
         st.markdown(
             f"""
-- **10 萬本金零股實戰最佳化預設**：
-  - 預設以 **`100,000` 元（10 萬）** 本金、**單筆風險 `1.25%`（最多虧 1,250 元）**、**最多同時持倉 `4 檔`**、**單檔上限 `30%`（3 萬）**、**同產業上限 `2 檔`** 運作（單筆平均投入約 `2.1 萬` 零股，不把資金切太碎，亦買得起千元高價強勢股零股；若本金擴增至 100 萬，可將最多持倉調高至 `8 檔`、單筆風險 `1%`、單檔上限 `25%`）。
-  - **券商低消提醒**：實盤下零股前，請確認券商已開啟 **「盤中／盤後零股手續費低消 1 元」**（以單筆 2.1 萬 × 2.8 折算手續費約 `8 元`；若未開啟零股 1 元低消而收一般 20 元低消，摩擦成本會增加）。
-- **成交時點（零未來函數）**：所有指標（箱頂、MA60、ATR14、量比、RS60）僅使用截至 `T` 日收盤已知歷史計算；`T` 日收盤確認突破後，一律以 **`T+1` 隔日開盤價** 執行買進與賣出。
-- **漲跌停鎖死與不追高模擬**：
-  - **買不進過濾**：`T+1` 開盤一字漲停鎖死（漲幅 ≥ `9.5%` 且全日 `最高 == 最低`）自動放棄；隔日開盤跳空 `> 5%` 或距箱頂／頸線累計 `> 10%` 啟動不追高保護。
+- **10 萬本金零股實戰預註冊合格預設**：
+  - 預設以 **`100,000` 元（10 萬）** 本金、**單筆風險 `0.75%`（初始最多虧 750 元）**、**最多同時持倉 `5 檔`**、**單檔上限 `25%`（2.5 萬）**、**同產業上限 `2 檔`**、**實務保守低消 `20 元` + 單邊滑價 `0.15%`** 運作（通過全期 `MDD ≤ 20%`、`2022 空頭虧損 ≤ 8%`、`Dollar PF ≥ 1.5`、`平均水位 ≥ 35%` 四道硬性淘汰線）。
+  - **券商低消實盤切換**：若您的券商已開啟 **「盤中／盤後零股手續費低消 1 元」**，可於右上角 `⚙️ 參數 → 回測區間 & 帳務設定` 將最低手續費由 `20 元` 改為 `1 元`。
+- **零冷啟動預暖機（Pre-Start Warm-up）与成交時點（零未來函數）**：
+  - 回測載入個股與大盤時皆自動往前預抓 **`{WARMUP_CALENDAR_DAYS}` 個日曆日（約 125+ 個交易日）** 先完成 `MA60`、`RS60`、`50~70 日箱型` 與 `W 底轉折` 因果暖機，再嚴格限制 `signal_date >= 起始日` 進場計價，徹底消除期初 3.5 個月空手失真。
+  - 所有指標僅使用截至 `T` 日收盤已知歷史；`T` 日收盤確認突破後，一律以 **`T+1` 隔日開盤價** 執行買進與賣出。
+- **漲跌停鎖死、處置股與不追高模擬**：
+  - **買不進過濾**：`T+1` 開盤一字漲停鎖死（漲幅 ≥ `9.5%` 且全日 `最高 == 最低`）自動放棄；隔日開盤跳空 `> 5%` 或距箱頂／頸線累計 `> 10%` 啟動不追高保護；盤後掃描自動串接證交所／櫃買中心處置股 API 標示分盤／預收警示。
   - **賣不掉順延**：出場訊號觸發後，若 `T+1` 遇開盤一字跌停鎖死（跌幅 ≤ `-9.5%` 且全日 `最高 == 最低`），自動順延至打開跌停之首個交易日開盤平倉。
-- **交易摩擦成本明細（單筆來回合計：普通股約 `{total_stock_cost:.2f}%` ／ ETF 約 `{total_etf_cost:.2f}%`）**：
-  - **券商手續費**：買賣雙邊各 `0.1425% × {fee_discount:.2f} 折 = {one_way_fee_pct:.4f}%`（雙邊合計 **`{round_trip_fee_pct:.2f}%`**）。
-  - **證券交易稅**：僅賣出課徵，普通股 **`0.30%`**、ETF **`0.10%`**。
-  - **價差與衝擊滑價**：買進價加計 **`+{slippage_pct:.2f}%`**、賣出價扣減 **`-{slippage_pct:.2f}%`**（雙邊合計 **`{round_trip_slip_pct:.2f}%`**）。
-- **還原權息與母體資料源**：
-  - 歷史日 K 預設採用 Yahoo Finance `auto_adjust=True` 還原除權息價格（策略與同股／0050 買進持有皆採完全同一套還原序列對齊）；目前大盤濾網與 RS60 基準指數為 **`{market_sym}`**。
-  - 全市場母體名單串接 **證交所（TWSE）** 與 **櫃買中心（TPEX）** 官方盤後收盤 OpenAPI（排除權證與無價停牌股，離線時以本地快照備援）。
+- **真實台幣摩擦成本明細（比例雙邊合計：普通股約 `{total_stock_cost:.2f}%` ／ ETF 約 `{total_etf_cost:.2f}%`，另套用低消保底）**：
+  - **券商手續費**：每筆買進與賣出各自依台股實務計算 `max({min_fee_twd:.0f} 元, floor(成交價金 × 0.1425% × {fee_discount:.2f}))`。
+  - **證券交易稅**：僅賣出課徵 `floor(賣出價金 × 稅率)`，普通股 **`0.30%`**、ETF **`0.10%`**。
+  - **價差與零股衝擊滑價**：買進價加計 **`+{slippage_pct:.2f}%`**、賣出價扣減 **`-{slippage_pct:.2f}%`**（雙邊合計 **`{round_trip_slip_pct:.2f}%`**）。
+  - **真實台幣賺賠比（Dollar PF）**：所有組合賺賠比一律以「**實際已實現台幣獲利總額 ÷ 實際已實現台幣虧損總額**」計算，真實反映不同停損寬度倉位大小與最低手續費侵蝕。
+- **還原權息與下單原始價校驗**：
+  - 歷史日 K 採用 Yahoo Finance `auto_adjust=True` 向過去前復權（消除歷史除權息假跳空破線，且最新收盤日基準即等於當日原始市價）；盤後掃描器另自動與證交所（TWSE）／櫃買中心（TPEX）官方當日原始收盤價交叉比對，偏差 `> 0.5%` 自動換算並警示。
 - **參數凍結與樣本外驗證聲明（Frozen Date: `{FROZEN_PARAM_DATE}`）**：
-  - 目前預設參數（50 日 ATR 箱型 `6.5×`、量比 `1.8x`、量縮確認、RS60、20 日通道出場、大盤 `^TWII` MA60 濾網）係檢視 `2018–2026` 高原穩健區後定版凍結，故 `2025–2026` 已屬「**選參後驗證期（Post-selection OOS）**」；真正的純未知未來盲測（True Forward OOS）以 **`{FROZEN_PARAM_DATE}` 凍結後（2027 年起）** 的市場表現為準。
+  - `2025–2026` 屬選參後驗證期（Post-selection OOS）；真正的純未知未來盲測（True Forward OOS）以 **`{FROZEN_PARAM_DATE}` 凍結後（2027 年起）** 的市場表現為準。
             """.strip()
         )
 
@@ -462,7 +518,7 @@ with h_c3:
             entry_lookback = st.slider(
                 "📦 箱型整理天數 (日)",
                 10,
-                60,
+                70,
                 step=5,
                 key=_k,
                 on_change=_make_sync_cb("entry_lookback", _k),
@@ -486,7 +542,7 @@ with h_c3:
                     st.slider(
                         "📐 箱高上限 (倍 ATR14，依√N自動縮放)",
                         4.0,
-                        10.0,
+                        11.0,
                         step=0.25,
                         key=_k,
                         on_change=_make_sync_cb("max_box_atr", _k),
@@ -609,7 +665,7 @@ with h_c3:
             CFG["atr_stop_mult_trend"] = atr_stop_multiplier
 
             st.caption(
-                "🔒 10萬零股實戰凍結組：50日 ATR 箱型(6.5×)、量比 1.8x、箱內量縮、RS60 強勢股、20日通道出場、大盤季線保護傘。"
+                "🔒 10萬零股預註冊實務合格組：50日 ATR 箱型(6.5×)、量比 1.5x、箱內量縮、RS60 強勢股、20日通道出場、大盤季線保護傘。"
             )
 
             use_vol_filter = vol_multiplier > 1.0
@@ -769,24 +825,52 @@ with h_c3:
             )
             CFG["initial_capital"] = initial_capital
 
-            _k = _bind_wkey("fee_discount")
-            fee_discount = float(
-                st.number_input(
-                    "手續費折數（請確認零股低消 1 元）",
-                    0.10,
-                    1.00,
-                    step=0.02,
+            fc1, fc2 = st.columns(2)
+            with fc1:
+                _k = _bind_wkey("fee_discount")
+                fee_discount = float(
+                    st.number_input(
+                        "手續費折數 (如 0.28)",
+                        0.10,
+                        1.00,
+                        step=0.02,
+                        key=_k,
+                        on_change=_make_sync_cb("fee_discount", _k),
+                    )
+                )
+                CFG["fee_discount"] = fee_discount
+            with fc2:
+                _k = _bind_wkey("min_fee_twd")
+                min_fee_twd = int(
+                    st.number_input(
+                        "單筆最低手續費 (元：零股優惠1 / 一般20)",
+                        0,
+                        50,
+                        step=1,
+                        key=_k,
+                        on_change=_make_sync_cb("min_fee_twd", _k),
+                        help="數位券商零股優惠填 1 元；未開啟優惠或傳統一般低消填 20 元（真實計入每筆買賣現金流與 Dollar PF）。",
+                    )
+                )
+                CFG["min_fee_twd"] = min_fee_twd
+
+            _k = _bind_wkey("slippage_pct")
+            slippage_pct = float(
+                st.slider(
+                    "單邊價差與衝擊滑價 (%：整張 0.10% / 零股實務 0.15% / 壓力 0.20%)",
+                    0.05,
+                    0.35,
+                    step=0.05,
                     key=_k,
-                    on_change=_make_sync_cb("fee_discount", _k),
+                    on_change=_make_sync_cb("slippage_pct", _k),
                 )
             )
-            CFG["fee_discount"] = fee_discount
+            CFG["slippage_pct"] = slippage_pct
 
         use_chase_filter, max_next_open_gap_pct, max_entry_chase_pct = True, 5.0, 10.0
         use_pct_stop, stop_loss_pct = False, 7.0
         use_trailing_stop = False
         max_hold_days = 45
-        slippage_pct = 0.10
 
 w_cfg = WBottomConfig(
     pivot_window=pivot_window,
@@ -828,6 +912,7 @@ bt_cfg = BacktestConfig(
     initial_capital=float(initial_capital),
     position_pct=100.0,
     fee_discount=float(fee_discount),
+    min_fee_twd=float(min_fee_twd),
     slippage_pct=float(slippage_pct),
     use_market_filter=use_market_filter,
     use_chase_filter=use_chase_filter,
@@ -852,6 +937,7 @@ bt_cfg = BacktestConfig(
 )
 
 start_str = start_date_val.isoformat()
+warm_start_str = compute_warmup_start_date(start_str, WARMUP_CALENDAR_DAYS)
 end_str = end_date_val.isoformat()
 oos_split_str = oos_split_val.isoformat()
 default_pool_str = ", ".join(DEFAULT_STOCK_POOL.keys())
@@ -862,6 +948,8 @@ market_bull_map, market_latest = cached_load_market_regime(
 )
 market_ret60_map: Dict[str, float] = market_latest.get("ret60_map", {})  # type: ignore[assignment]
 active_market_sym = str(market_latest.get("symbol", "加權指數 ^TWII"))
+latest_mkt_date = str(market_latest.get("date", ""))
+is_market_bull_now = bool(market_latest.get("is_bull", True))
 
 # ---------------- 精簡 3 分頁 ----------------
 tab1, tab2, tab3 = st.tabs(["📊 看圖", "🔍 找標的", "🗂️ 統計"])
@@ -923,12 +1011,14 @@ with tab1:
     if target_code:
         with st.spinner(f"載入 {get_display_label(target_code)}..."):
             df_single = cached_load_stock_data(
-                target_code, start_date=start_str, end_date=end_str, stamp=current_stamp
+                target_code, start_date=warm_start_str, end_date=end_str, stamp=current_stamp
             )
 
         if df_single.empty:
             st.error(f"查無 `{target_code}` 資料")
         else:
+            last_single_date = str(df_single["date"].iloc[-1])
+            render_data_provenance_banner(last_single_date, active_market_sym)
             res = simulate_stock_trades(
                 target_code,
                 df_single,
@@ -938,6 +1028,7 @@ with tab1:
                 market_bull_map=market_bull_map,
                 oos_split_date=oos_split_str,
                 market_ret60_map=market_ret60_map,
+                eval_start_date=start_str,
             )
             m = res["metrics"]
             sp_single = res["split_metrics"]
@@ -1167,14 +1258,17 @@ with tab1:
 
             render_methodology_disclosure(
                 fee_discount=float(fee_discount),
+                min_fee_twd=float(min_fee_twd),
                 slippage_pct=float(slippage_pct),
                 market_sym=active_market_sym,
             )
 
 # ==============================================================================
-# Tab 2: 極簡盤後找標的
+# Tab 2: 極簡盤後找標的 & T+1 下單清單匯出 & 既有持倉出場健檢
 # ==============================================================================
 with tab2:
+    render_data_provenance_banner(latest_mkt_date, active_market_sym)
+
     s_c1, s_c2 = st.columns([2.2, 1.0], vertical_alignment="center")
     with s_c1:
         pool_mode_scan = st.radio(
@@ -1194,7 +1288,7 @@ with tab2:
     if pool_mode_scan == "🌐 全市場活躍股":
         st.caption(
             f"📌 **全市場活躍股母體定義**：證交所上市（TWSE）＋櫃買上櫃（TPEX）全部普通股（排除 ETF／權證）"
-            f" → 保留「單日成交量 ≥ `{min_lots_filter:,}` 張」或「單日成交值 ≥ `{min_turnover_m_filter:,} 百萬`（5,000萬）」之全數活躍股（依目前本金 `{initial_capital:,}` 元與單筆 `{CFG['risk_per_trade']:g}%` 風險／單檔 `{CFG['max_position_pct']}%` 上限自動換算建議零股股數）。"
+            f" → 保留「單日成交量 ≥ `{min_lots_filter:,}` 張」或「單日成交值 ≥ `{min_turnover_m_filter:,} 百萬`（5,000萬）」之全數活躍股（依本金 `{initial_capital:,}` 元、單筆風險 `{CFG['risk_per_trade']:g}%`、單檔上限 `{CFG['max_position_pct']}%`、低消 `{min_fee_twd}` 元與滑價 `{slippage_pct:.2f}%` 同口徑精算建議零股數與 T+1 追買上限價）。"
         )
 
     custom_scan_str = default_pool_str
@@ -1202,6 +1296,25 @@ with tab2:
         custom_scan_str = st.text_area(
             "自訂代碼", value=default_pool_str, height=70, label_visibility="collapsed", key="custom_scan_in"
         )
+
+    cur_scan_sig = (
+        strategy_type,
+        pool_mode_scan,
+        custom_scan_str if pool_mode_scan == "✏️ 自訂" else "",
+        int(recent_bars_scan),
+        float(watch_dist_scan),
+        int(min_lots_filter),
+        bool(use_market_filter),
+        repr(trend_cfg) if strategy_type == "trend" else repr(w_cfg),
+        float(initial_capital),
+        float(CFG["risk_per_trade"]),
+        float(CFG["max_position_pct"]),
+        float(fee_discount),
+        float(min_fee_twd),
+        float(slippage_pct),
+        float(bt_cfg.box_reentry_stop_pct),
+        float(bt_cfg.atr_stop_multiplier),
+    )
 
     if st.button("🔍 開始掃描", type="primary", use_container_width=True):
         if force_scan_refresh:
@@ -1237,7 +1350,7 @@ with tab2:
             chunk_size=80,
             progress_callback=lambda p, msg: prog_s.progress(min(max(p, 0.02), 0.95), text=msg),
         )
-        prog_s.progress(0.97, text="計算突破訊號...")
+        prog_s.progress(0.97, text="計算突破訊號、處置股警示與 T+1 下單倉位...")
         df_b, df_w, sig_lookup = scan_daily_signals(
             scan_dfs,
             w_cfg,
@@ -1255,11 +1368,19 @@ with tab2:
             risk_per_trade_pct=float(CFG["risk_per_trade"]),
             account_capital=float(initial_capital),
             max_position_pct=float(CFG["max_position_pct"]),
+            fee_discount=float(fee_discount),
+            min_fee_twd=float(min_fee_twd),
+            slippage_pct=float(slippage_pct),
+            use_market_filter=bool(use_market_filter),
+            market_is_bull=is_market_bull_now,
+            max_next_open_gap_pct=bt_cfg.max_next_open_gap_pct,
+            max_entry_chase_pct=bt_cfg.max_entry_chase_pct,
             market_ret60_map=market_ret60_map,
         )
         prog_s.empty()
 
         st.session_state["scan_strategy"] = strategy_type
+        st.session_state["scan_sig"] = cur_scan_sig
         st.session_state["scan_summary"] = (total_univ, total_liq, len(scan_dfs))
         st.session_state["scan_dfs"] = scan_dfs
         st.session_state["scan_breakout"] = df_b
@@ -1267,6 +1388,12 @@ with tab2:
         st.session_state["scan_lookup"] = sig_lookup
 
     if "scan_breakout" in st.session_state and st.session_state.get("scan_strategy") == strategy_type:
+        if st.session_state.get("scan_sig") != cur_scan_sig:
+            st.markdown(
+                '<div class="stale-pill">⚠️ 參數、篩選範圍或摩擦成本已變更（尚未重新執行）！下方顯示的仍是上一組設定的掃描結果，請點擊上方「🔍 開始掃描」更新名單與建議股數。</div>',
+                unsafe_allow_html=True,
+            )
+
         df_b = st.session_state["scan_breakout"]
         df_w = st.session_state["scan_watch"]
         scan_dfs_cached = st.session_state["scan_dfs"]
@@ -1275,35 +1402,59 @@ with tab2:
         univ_cnt = scan_sum[0]
         liq_cnt = scan_sum[1] if len(scan_sum) >= 3 else scan_sum[1]
         loaded_cnt = scan_sum[2] if len(scan_sum) >= 3 else len(scan_dfs_cached)
+        scan_asof_dates = [
+            str(d["date"].iloc[-1]) for d in scan_dfs_cached.values() if d is not None and not d.empty
+        ]
+        eff_scan_date = max(scan_asof_dates) if scan_asof_dates else latest_mkt_date
 
         if market_latest.get("close", 0) > 0:
-            is_mkt_bull = bool(market_latest.get("is_bull", True))
             mkt_tag = (
-                f"🟢 {market_latest['symbol']} {market_latest['close']:,.0f} ≥ 季線 {market_latest['ma']:,.0f}（多頭可操作）"
-                if is_mkt_bull
-                else f"🔴 {market_latest['symbol']} {market_latest['close']:,.0f} < 季線 {market_latest['ma']:,.0f}（保護傘啟動：建議觀望）"
+                f"🟢 {market_latest['symbol']} {market_latest['close']:,.0f} ≥ 季線 {market_latest['ma']:,.0f}（多頭可開新倉）"
+                if is_market_bull_now
+                else f"🔴 {market_latest['symbol']} {market_latest['close']:,.0f} < 季線 {market_latest['ma']:,.0f}（大盤保護傘啟動：暫停新倉，建議零股數已自動歸零）"
             )
-            st.caption(mkt_tag)
+            st.caption(f"{mkt_tag} ｜ 掃描日K截至：`{eff_scan_date}`")
 
+        fresh_buy_cnt = (
+            int(df_b["操作建議"].astype(str).str.startswith("🟢").sum())
+            if (not df_b.empty and "操作建議" in df_b.columns)
+            else 0
+        )
         st.markdown(
             f'<div class="scan-pill">上市櫃普通股母體 <b>{univ_cnt:,}</b> 檔 → 流動性達標 <b>{liq_cnt:,}</b> 檔 → 載入掃描 <b>{loaded_cnt:,}</b> 檔 ｜ '
-            f"已突破 <b>{len(df_b)}</b> 檔 ｜ 觀察中 <b>{len(df_w)}</b> 檔</div>",
+            f'近{recent_bars_scan}日突破 <b>{len(df_b)}</b> 檔（其中明日T+1可買 <b>{fresh_buy_cnt}</b> 檔）｜ 觀察中 <b>{len(df_w)}</b> 檔</div>',
             unsafe_allow_html=True,
         )
 
-        st_a, st_b = st.tabs([f"🔥 已突破 ({len(df_b)})", f"👀 觀察中 ({len(df_w)})"])
+        st_a, st_b = st.tabs([f"🔥 已突破 & T+1下單表 ({len(df_b)})", f"👀 觀察中預掛表 ({len(df_w)})"])
         with st_a:
             if df_b.empty:
                 st.caption("無符合標的")
             else:
-                st.dataframe(df_b, use_container_width=True, hide_index=True, height=240)
+                st.dataframe(df_b, use_container_width=True, hide_index=True, height=250)
+                brk_csv = df_b.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📥 匯出明日 T+1 盤前零股下單清單 CSV",
+                    data=brk_csv,
+                    file_name=f"tw_quant_t1_orders_{strategy_type}_{eff_scan_date}.csv",
+                    mime="text/csv",
+                    key="dl_scan_brk_csv",
+                )
         with st_b:
             if df_w.empty:
                 st.caption("無符合標的")
             else:
-                st.dataframe(df_w, use_container_width=True, hide_index=True, height=240)
+                st.dataframe(df_w, use_container_width=True, hide_index=True, height=250)
+                watch_csv = df_w.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📥 匯出觀察名單預掛觸發清單 CSV",
+                    data=watch_csv,
+                    file_name=f"tw_quant_watchlist_{strategy_type}_{eff_scan_date}.csv",
+                    mime="text/csv",
+                    key="dl_scan_watch_csv",
+                )
 
-        preview_opts = [f"🔥 {r['代碼']} {r['名稱']}" for _, r in df_b.iterrows()] + [
+        preview_opts = [f"🔥 {r['代碼']} {r['名稱']} [{r.get('操作建議', '')}]" for _, r in df_b.iterrows()] + [
             f"👀 {r['代碼']} {r['名稱']} (差{r['距突破(%)']}%)" for _, r in df_w.iterrows()
         ]
         if preview_opts:
@@ -1338,10 +1489,72 @@ with tab2:
                         chart_height=350,
                     )
 
+    # ---------------- 新增：既有持倉出場／移動防守健檢 ----------------
+    with st.expander("🛡️ 既有持倉出場／移動防守健檢（輸入手中持股，盤後一鍵診斷「續抱 ✅」或「明日開盤賣出 🚨」）", expanded=False):
+        st.caption(
+            "每行輸入一檔：`代碼 買進成本價 當初箱頂價 股數`（箱頂價與股數可省略，例如 `3231 115.5 113.5 150` 或 `2330 1050`）。"
+            "系統依當前出場規則（假突破跌回箱頂、ATR初始停損、20日低點通道／ATR吊燈）自動計算今日有效防守價。"
+        )
+        if "holdings_check_input" not in st.session_state:
+            st.session_state["holdings_check_input"] = "2330 1050 1040 20\n3231 115.0 113.5 180"
+
+        def _fill_from_open_portfolio() -> None:
+            pres_open = st.session_state.get("port_res", {}).get("portfolio_trades", [])
+            open_trs = [t for t in pres_open if getattr(t, "is_open", False)]
+            if open_trs:
+                st.session_state["holdings_check_input"] = "\n".join(
+                    f"{t.code} {t.entry_price} {t.breakout_price} {t.shares}" for t in open_trs
+                )
+
+        hc1, hc2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+        with hc1:
+            holdings_raw = st.text_area(
+                "持倉清單",
+                key="holdings_check_input",
+                height=82,
+                label_visibility="collapsed",
+            )
+        with hc2:
+            if "port_res" in st.session_state:
+                st.button(
+                    "📥 帶入回測未平倉股",
+                    on_click=_fill_from_open_portfolio,
+                    use_container_width=True,
+                )
+            run_hold_btn = st.button("🛡️ 執行出場健檢", type="primary", use_container_width=True)
+
+        if run_hold_btn:
+            parsed_h = parse_holdings_text(holdings_raw)
+            if not parsed_h:
+                st.warning("請輸入至少一檔持股代碼與買進成本價。")
+            else:
+                h_codes = [item["code"] for item in parsed_h]
+                h_start = (get_tw_today() - dt.timedelta(days=260)).isoformat()
+                h_dfs = batch_load_stock_data(h_codes, start_date=h_start, end_date=get_tw_today().isoformat())
+                st.session_state["holdings_diag_df"] = evaluate_held_positions(
+                    holdings=parsed_h,
+                    stock_dfs=h_dfs,
+                    trend_config=trend_cfg,
+                    main_exit_mode=bt_cfg.main_exit_mode,
+                    atr_trail_multiplier=bt_cfg.atr_trail_multiplier,
+                    use_box_reentry_stop=bt_cfg.use_box_reentry_stop,
+                    box_reentry_stop_pct=bt_cfg.box_reentry_stop_pct,
+                    use_atr_stop=bt_cfg.use_atr_stop,
+                    atr_stop_multiplier=bt_cfg.atr_stop_multiplier,
+                    fee_discount=float(fee_discount),
+                    min_fee_twd=float(min_fee_twd),
+                    slippage_pct=float(slippage_pct),
+                )
+
+        if "holdings_diag_df" in st.session_state and not st.session_state["holdings_diag_df"].empty:
+            st.dataframe(st.session_state["holdings_diag_df"], use_container_width=True, hide_index=True)
+
 # ==============================================================================
-# Tab 3: 極簡組合統計回測
+# Tab 3: 極簡組合統計回測 & 逐年連續拆解 & 出場對決 & 24組預註冊壓力測試
 # ==============================================================================
 with tab3:
+    render_data_provenance_banner(latest_mkt_date, active_market_sym)
+
     b_c1, b_c2 = st.columns([2.2, 1.0], vertical_alignment="center")
     with b_c1:
         pool_mode_bt = st.radio(
@@ -1373,7 +1586,7 @@ with tab3:
                         step=0.25,
                         key=_k,
                         on_change=_make_sync_cb("risk_per_trade", _k),
-                        help="10萬本金預設 1.25%（單筆最多虧 1,250 元），依『進場價 → 初始停損價（含台股稅費滑價）』距離自動反推買進零股股數。",
+                        help="10萬本金預註冊實務預設 0.75%（初始最多虧 750 元），依『進場價 → 初始停損價（含台股稅費低消滑價）』距離自動反推買進零股股數。",
                     )
                 )
                 CFG["risk_per_trade"] = risk_per_trade_pct
@@ -1388,7 +1601,7 @@ with tab3:
                     20,
                     key=_k,
                     on_change=_make_sync_cb("max_positions", _k),
-                    help="10萬零股實戰預設最多同時 4 檔（每檔約 2~3 萬零股，避免切太碎）；若為 100 萬以上資金可調至 8 檔。",
+                    help="10萬零股預註冊實務預設最多同時 5 檔（單檔上限 25%）；若為 100 萬以上資金可調至 8 檔。",
                 )
             )
             CFG["max_positions"] = max_positions
@@ -1432,16 +1645,17 @@ with tab3:
             )
             CFG["max_bt_stocks"] = max_bt_stocks
 
+    cost_tag_disp = f"低消 `{min_fee_twd}` 元｜滑價 `{slippage_pct:.2f}%`｜`{fee_discount:.2f}` 折"
     if pool_mode_bt == "🌐 全市場活躍股":
-        cap_desc = f"依成交值排序取前 **{max_bt_stocks}** 檔（可於右側「組合設定」拉至 700+ 納入全數達標股）"
+        cap_desc = f"依成交值排序取前 **{max_bt_stocks}** 檔（可拉至 700+ 納入全數達標股，或切換「⭐ 精選42檔」對照存活者偏誤落差）"
         st.caption(
-            f"📌 **10萬零股實戰預設（本金 `{initial_capital:,}` 元｜單筆風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔｜單檔 ≤`{max_position_pct:g}%`）** — "
-            f"母體漏斗：上市櫃普通股（排除 ETF／權證）→ 單日 ≥ `{min_lots_filter:,}` 張或 ≥ `5,000 萬` → {cap_desc}。"
+            f"📌 **10萬零股實戰設定（本金 `{initial_capital:,}` 元｜風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔｜單檔 ≤`{max_position_pct:g}%`｜{cost_tag_disp}）** — "
+            f"母體漏斗：上市櫃普通股 → 單日 ≥ `{min_lots_filter:,}` 張或 ≥ `5,000 萬` → {cap_desc}。"
         )
     elif pool_mode_bt == "⭐ 精選42檔":
         st.caption(
-            f"📌 **精選 42 檔母體（本金 `{initial_capital:,}` 元｜單筆風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔）**："
-            "涵蓋台灣 50 核心權值、中大型電子傳產金融與代表性 ETF，空頭期大盤濾網空手避險、最大回撤約小於 0050 一半。"
+            f"📌 **精選 42 檔低偏誤基準池（本金 `{initial_capital:,}` 元｜風險 `{risk_per_trade_pct:g}%`｜上限 `{max_positions}` 檔｜{cost_tag_disp}）**："
+            "涵蓋台灣 50 核心權值與跨產業代表龍頭，可與 250/550 檔全市場池直接對照量化存活者偏誤大小。"
         )
 
     custom_bt_str = default_pool_str
@@ -1450,8 +1664,25 @@ with tab3:
             "自訂回測代碼", value=default_pool_str, height=70, label_visibility="collapsed", key="pool_bt_in"
         )
 
+    cur_port_sig = (
+        strategy_type,
+        pool_mode_bt,
+        custom_bt_str if pool_mode_bt == "✏️ 自訂" else "",
+        int(max_bt_stocks) if pool_mode_bt == "🌐 全市場活躍股" else 0,
+        start_str,
+        end_str,
+        oos_split_str,
+        repr(bt_cfg),
+        repr(trend_cfg) if strategy_type == "trend" else repr(w_cfg),
+        sizing_mode,
+        float(risk_per_trade_pct),
+        int(max_positions),
+        float(max_position_pct),
+        int(max_per_sector),
+    )
+
     if st.button("🚀 執行組合回測", type="primary", use_container_width=True):
-        prog = st.progress(0.02, text="載入標的...")
+        prog = st.progress(0.02, text="載入標的與 180 日預暖機歷史日K...")
         if pool_mode_bt == "🌐 全市場活躍股":
             eff_lots = float(min_lots_filter) if use_liquidity_filter else 100.0
             eff_val = float(min_turnover_m_filter) if use_liquidity_filter else 10.0
@@ -1474,21 +1705,19 @@ with tab3:
 
         stock_dfs_bt = batch_load_stock_data(
             tickers,
-            start_date=start_str,
+            start_date=warm_start_str,
             end_date=end_str,
             chunk_size=75,
             progress_callback=lambda p, msg: prog.progress(min(max(p, 0.02), 0.92), text=msg),
         )
         prog.progress(0.94, text="載入 0050 基準指數...")
-        bm_df_bt = stock_dfs_bt.get("0050", pd.DataFrame())
+        bm_df_bt = cached_load_stock_data("0050", start_date=start_str, end_date=end_str, stamp=current_stamp)
         bm_label_bt = "0050 買進持有"
-        if bm_df_bt is None or bm_df_bt.empty:
-            bm_df_bt = cached_load_stock_data("0050", start_date=start_str, end_date=end_str, stamp=current_stamp)
         if bm_df_bt is None or bm_df_bt.empty:
             bm_df_bt = cached_load_stock_data("^TWII", start_date=start_str, end_date=end_str, stamp=current_stamp)
             bm_label_bt = "加權指數 B&H"
 
-        prog.progress(0.95, text="模擬風險倉位組合交易與 IS/OOS 分段...")
+        prog.progress(0.95, text="模擬真實低消現金流、預暖機組合交易與逐年績效拆解...")
         st.session_state["port_res"] = run_portfolio_backtest(
             stock_dfs_bt,
             w_cfg,
@@ -1504,12 +1733,15 @@ with tab3:
             max_position_pct=float(max_position_pct),
             max_per_sector=int(max_per_sector),
             market_ret60_map=market_ret60_map,
+            eval_start_date=start_str,
         )
+        st.session_state["port_sig"] = cur_port_sig
+        st.session_state["port_eval_start"] = start_str
         st.session_state["port_dfs"] = stock_dfs_bt
         st.session_state["port_bm_df"] = bm_df_bt
         st.session_state["port_strat"] = strategy_type
         st.session_state["port_cnt"] = len(stock_dfs_bt)
-        st.session_state["port_funnel_desc"] = f"{pool_funnel_desc}（成功載入歷史日K {len(stock_dfs_bt):,} 檔）"
+        st.session_state["port_funnel_desc"] = f"{pool_funnel_desc}（成功載入含暖機日K {len(stock_dfs_bt):,} 檔）"
         st.session_state["port_max_pos"] = max_positions
         st.session_state["port_sizing_args"] = {
             "sizing_mode": sizing_mode,
@@ -1517,6 +1749,8 @@ with tab3:
             "max_position_pct": float(max_position_pct),
             "max_per_sector": int(max_per_sector),
         }
+        st.session_state.pop("port_exit_cmp", None)
+        st.session_state.pop("port_showdown_df", None)
 
         default_hm_preset = "w_depth_x_target" if strategy_type == "w_bottom" else "entry_x_exit"
         if len(stock_dfs_bt) <= 60:
@@ -1536,6 +1770,7 @@ with tab3:
                 risk_per_trade_pct=float(risk_per_trade_pct),
                 max_position_pct=float(max_position_pct),
                 max_per_sector=int(max_per_sector),
+                eval_start_date=start_str,
             )
             st.session_state["port_heatmap_preset"] = default_hm_preset
         else:
@@ -1543,21 +1778,29 @@ with tab3:
         prog.empty()
 
     if "port_res" in st.session_state and st.session_state.get("port_strat") == strategy_type:
+        if st.session_state.get("port_sig") != cur_port_sig:
+            st.markdown(
+                '<div class="stale-pill">⚠️ 參數、選股池或低消滑價已變更，尚未重新執行！下方顯示的仍是上一組參數的舊結果，請點擊上方「🚀 執行組合回測」更新數據。</div>',
+                unsafe_allow_html=True,
+            )
+
         pres = st.session_state["port_res"]
         sm = pres["all_sample_metrics"]
         pm = pres["portfolio_metrics"]
         sp_port = pres["split_metrics"]
         pm_oos = sp_port["oos"]
         sz = pres.get("sizing_summary", {})
+        ann_df: pd.DataFrame = pres.get("annual_df", pd.DataFrame())
         bm_label_disp = pres.get("benchmark_label", "0050 買進持有")
         bm_short_col = "0050 B&H" if "0050" in bm_label_disp else "大盤 B&H"
         used_max_pos = st.session_state.get("port_max_pos", max_positions)
         split_used = sp_port.get("split_date", oos_split_str)
+        eval_start_used = st.session_state.get("port_eval_start", start_str)
         funnel_used = st.session_state.get("port_funnel_desc", f"共 {st.session_state.get('port_cnt', 0)} 檔")
 
         oos_port_ret = f"{pm_oos['total_return_pct']:+.1f}%" if pm_oos.get("has_data") else "—"
         oos_port_sub = (
-            f"OOS PF {pm_oos['profit_factor']:.2f} · {pm_oos['total_trades']}筆"
+            f"Dollar PF {pm_oos['profit_factor']:.2f} · {pm_oos['total_trades']}筆"
             if pm_oos.get("has_data")
             else "無OOS區間"
         )
@@ -1571,34 +1814,34 @@ with tab3:
                     f"年化 {pm['cagr_pct']:+.1f}%",
                 ),
                 (
-                    bm_label_disp,
-                    f"{pm['benchmark_return_pct']:+.1f}%",
-                    _tone_sign(pm["benchmark_return_pct"]),
-                    f"超額 {pm['excess_return_pct']:+.1f}%",
+                    "Calmar / Sharpe",
+                    f"{pm['calmar_ratio']:.2f}",
+                    "pos" if pm["calmar_ratio"] >= 1.0 else "",
+                    f"Sharpe {pm['sharpe_ratio']:.2f} (曝險{pm['active_sharpe_ratio']:.2f})",
+                ),
+                (
+                    "組合 MDD / 水下",
+                    f"{pm['mdd_pct']:.1f}%",
+                    "neg" if pm["mdd_pct"] < -20 else ("pos" if pm["mdd_pct"] >= -18.5 else ""),
+                    f"最長水下 {pm['max_underwater_days']} 日",
+                ),
+                (
+                    "真實 Dollar PF",
+                    f"{pm['profit_factor']:.2f}",
+                    "pos" if pm["profit_factor"] >= 1.5 else ("neg" if 0 < pm["profit_factor"] < 1.0 else ""),
+                    f"未加權%PF {pm['pct_profit_factor']:.2f}",
+                ),
+                (
+                    "勝率 / 最大連虧",
+                    f"{pm['win_rate_pct']:.0f}%",
+                    "",
+                    f"實買{pm['total_trades']}筆 · 連虧{pm['max_consecutive_losses']}筆",
                 ),
                 (
                     f"樣本外 ({split_used[:4]}~)",
                     oos_port_ret,
                     _tone_sign(pm_oos["total_return_pct"]) if pm_oos.get("has_data") else "",
                     oos_port_sub,
-                ),
-                (
-                    "組合 MDD",
-                    f"{pm['mdd_pct']:.1f}%",
-                    "neg" if pm["mdd_pct"] < -15 else "",
-                    f"{bm_short_col} {pm['benchmark_mdd_pct']:.1f}%",
-                ),
-                (
-                    "組合執行勝率",
-                    f"{pm['win_rate_pct']:.0f}%",
-                    "",
-                    f"實買 {pm['total_trades']}/{sm['total_trades']} 筆",
-                ),
-                (
-                    "組合 PF / 期望",
-                    f"{pm['profit_factor']:.2f}",
-                    "pos" if pm["profit_factor"] >= 1.3 else ("neg" if 0 < pm["profit_factor"] < 1.0 else ""),
-                    f"期望 {pm['expectancy_pct']:+.2f}%",
                 ),
             ]
         )
@@ -1613,7 +1856,7 @@ with tab3:
             )
         else:
             st.markdown(
-                f'<div class="info-pill">📊 <b>本次回測母體漏斗</b>：{funnel_used} ｜ 大盤濾網與 RS60 基準：<b>{active_market_sym}</b></div>',
+                f'<div class="info-pill">📊 <b>本次回測母體漏斗</b>：{funnel_used} ｜ {bm_label_disp} 同區間總報酬 <b>{pm["benchmark_return_pct"]:+.1f}%</b>（MDD <b>{pm["benchmark_mdd_pct"]:.1f}%</b>，超額 <b>{pm["excess_return_pct"]:+.1f}%</b>）</div>',
                 unsafe_allow_html=True,
             )
 
@@ -1623,22 +1866,33 @@ with tab3:
             hide_index=True,
         )
 
+        # ---------------- 內建逐年連續績效拆解表（徹底消滅手動切單年之冷啟動空窗失真） ----------------
+        if ann_df is not None and not ann_df.empty:
+            with st.expander("📅 逐年連續績效拆解表（零冷啟動空窗、不強行切斷跨年波段持倉）", expanded=True):
+                st.dataframe(ann_df, use_container_width=True, hide_index=True)
+                st.caption(
+                    "📌 **年度回撤雙口徑說明**："
+                    "① **年內獨立MDD(%)**＝以前一年底收盤淨值為基準，僅衡量「該曆年內高點至低點」的最大回落；"
+                    "② **跨年峰值DD(%)**＝衡量該曆年內相對「全歷史最高峰（含跨年前高）」的水下最深幅度（其全期極值與上方組合總 MDD 完全一致）。"
+                )
+
         sz_mode_used = sz.get("sizing_mode", "risk")
         sz_tag = (
-            f"單筆風險 {sz.get('risk_per_trade_pct', 1.25):g}% / 單檔≤{sz.get('max_position_pct', 30):g}%"
+            f"單筆風險 {sz.get('risk_per_trade_pct', 0.75):g}% / 單檔≤{sz.get('max_position_pct', 25):g}%"
             if sz_mode_used == "risk"
-            else f"等權均分 / 單檔≤{sz.get('max_position_pct', 30):g}%"
+            else f"等權均分 / 單檔≤{sz.get('max_position_pct', 25):g}%"
         )
         sec_tag = (
             f" / 同產業≤{sz.get('max_per_sector', 2)}檔"
             if sz.get("max_per_sector", 0) > 0
             else ""
         )
+        cost_used_tag = f"低消{sz.get('min_fee_twd', min_fee_twd):.0f}元+滑價{sz.get('slippage_pct', slippage_pct):.2f}%"
 
         if not pres["equity_df"].empty:
             render_equity_chart(
                 pres["equity_df"],
-                title=f"組合淨值 vs {bm_label_disp} ({st.session_state.get('port_cnt', 0)}檔｜上限{used_max_pos}檔｜{sz_tag}{sec_tag})",
+                title=f"組合淨值 vs {bm_label_disp} ({st.session_state.get('port_cnt', 0)}檔｜上限{used_max_pos}檔｜{sz_tag}{sec_tag}｜{cost_used_tag})",
                 chart_height=290,
                 benchmark_label=bm_label_disp,
                 oos_split_date=split_used,
@@ -1650,10 +1904,13 @@ with tab3:
             else f"✅ 樣本外已執行 <b>{pm_oos.get('total_trades', 0)} 筆</b>（≥{MIN_RELIABLE_SAMPLE_SIZE} 筆）；"
         )
         sizing_telemetry = (
-            f"平均單筆倉位 <b>{sz.get('avg_alloc_pct', 0.0):.1f}%</b>（平均風險 <b>{sz.get('avg_risk_pct', 0.0):.2f}%</b>、平均總水位 <b>{sz.get('avg_exposure_pct', 0.0):.1f}%</b>）；"
+            f"平均單筆投入 <b>{sz.get('avg_alloc_twd', 0.0):,.0f} 元 / {sz.get('avg_alloc_pct', 0.0):.1f}%</b>"
+            f"（平均單筆風險 <b>{sz.get('avg_risk_pct', 0.0):.2f}%</b>、平均總水位 <b>{sz.get('avg_exposure_pct', 0.0):.1f}%</b>、"
+            f"單筆淨值期望貢獻 <b>{pm['portfolio_expectancy_pct']:+.2f}% / {pm['expectancy_twd']:+,.0f} 元</b>、"
+            f"單筆最重淨值虧損衝擊 <b>{pm['worst_trade_impact_pct']:.2f}%</b>、"
+            f"全期累計手續費+稅+滑價摩擦共 <b>{pm['total_friction_twd']:,.0f} 元</b>）；"
             f"全池共觸發 {sm['total_trades']} 筆（滿倉略過 {sz.get('skipped_max_pos', 0)} 筆、"
-            f"同產業上限略過 {sz.get('skipped_sector_cap', 0)} 筆、現金不足略過 {sz.get('skipped_cash', 0)} 筆；"
-            f"全池未限倉 PF 為 {sm['profit_factor']:.2f}）。"
+            f"同產業上限略過 {sz.get('skipped_sector_cap', 0)} 筆、現金不足略過 {sz.get('skipped_cash', 0)} 筆）。"
         )
         w_note_part = (
             "<br/>📐 <b>策略特性提醒</b>：W 底若開啟等幅滿足停利會截斷右尾大波段贏家，可於右上角「⚙️ 參數」關閉等幅停利改走順勢追蹤比較。"
@@ -1662,12 +1919,94 @@ with tab3:
         )
         st.markdown(
             f'<div class="warn-pill">{sample_warn_part}'
-            f'實盤倉位設定：<b>{sz_tag}{sec_tag}</b>，{sizing_telemetry}<br/>'
-            f'📌 <b>存活者偏誤與參數凍結提醒</b>：股票池由當前在市成交值名單篩選（含贏家偏誤，回測數字須打折看）；'
-            f'預設參數於 <b>{FROZEN_PARAM_DATE}</b> 針對 10 萬零股實戰定版凍結，<b>真正的未知未來盲測以 {FROZEN_PARAM_DATE} 凍結後（2027 年起）為準</b>。'
+            f'實盤倉位與摩擦設定：<b>{sz_tag}{sec_tag}（{cost_used_tag}）</b>，{sizing_telemetry}<br/>'
+            f'📌 <b>存活者偏誤提醒</b>：全市場活躍池由當前在市成交值篩選（含贏家前視偏誤），請搭配下方「🧪 預註冊 24 組 × 42檔基準池雙池對照」檢視偏誤打折後之真實年化；'
+            f'<b>未知未來盲測以 {FROZEN_PARAM_DATE} 凍結後（2027 年起）為準</b>。'
             f"{w_note_part}</div>",
             unsafe_allow_html=True,
         )
+
+        # ---------------- 量化實驗室 A：波段主出場對決（M日低點通道 vs ATR 吊燈，含 2022 空頭與 2024 震盪年） ----------------
+        if strategy_type == "trend" and "port_dfs" in st.session_state:
+            with st.expander("⚔️ 波段主出場對決（15/20/25日低點通道 vs 3.0/3.5/4.0×ATR 吊燈 — 含 2022 空頭與 2024 震盪年檢驗）", expanded=False):
+                if st.button("⚔️ 執行 6 種出場機制同池對決", key="btn_run_exit_cmp", use_container_width=True):
+                    with st.spinner("正在同池比較 6 種出場機制（含預暖機與真實低消現金流）..."):
+                        sz_a = st.session_state.get("port_sizing_args", {})
+                        st.session_state["port_exit_cmp"] = run_exit_mode_comparison(
+                            st.session_state["port_dfs"],
+                            w_cfg,
+                            bt_cfg,
+                            trend_config=trend_cfg,
+                            max_positions=used_max_pos,
+                            market_bull_map=market_bull_map,
+                            market_ret60_map=market_ret60_map,
+                            benchmark_df=st.session_state.get("port_bm_df"),
+                            oos_split_date=split_used,
+                            sizing_mode=sz_a.get("sizing_mode", sizing_mode),
+                            risk_per_trade_pct=float(sz_a.get("risk_per_trade_pct", risk_per_trade_pct)),
+                            max_position_pct=float(sz_a.get("max_position_pct", max_position_pct)),
+                            max_per_sector=int(sz_a.get("max_per_sector", max_per_sector)),
+                            eval_start_date=eval_start_used,
+                        )
+                if "port_exit_cmp" in st.session_state:
+                    st.dataframe(st.session_state["port_exit_cmp"], use_container_width=True, hide_index=True)
+
+        # ---------------- 量化實驗室 B：預註冊 24 組參數 × 3 種摩擦情境 × 42/250檔雙池存活者偏誤對決矩陣 ----------------
+        if strategy_type == "trend" and "port_dfs" in st.session_state:
+            with st.expander("🧪 10萬零股預註冊 24 組參數 × 3 種摩擦情境 × 42檔基準池雙池存活者偏誤對決矩陣", expanded=False):
+                st.caption(
+                    "預註冊規則（不事後改標準）：單筆風險 `0.75 / 1.0 / 1.25%` × 量比 `1.5 / 1.8x` × 持倉 `4 / 5 檔` × 箱型 `40 / 50 日` 共 24 組；"
+                    "同時測試樂觀（`1元+0.10%`）、實務（`20元+0.15%`，主排名）、壓力（`20元+0.20%`）與 **精選 42 檔池** 偏誤折扣。"
+                    "淘汰線：`實務 MDD > 20%`、`2022 虧損 > 8%`、`Dollar PF < 1.5`、`平均水位 < 35%` 任一觸發即淘汰，合格組依 **實務 Calmar** 排名。"
+                )
+                sd_c1, sd_c2 = st.columns([1.4, 1.0], vertical_alignment="center")
+                with sd_c1:
+                    sd_cap_choice = st.radio(
+                        "單檔倉位上限口徑",
+                        options=["單檔上限 25% (預註冊基準)", "單檔上限 30% (放寬對照)"],
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        key="sd_cap_radio",
+                    )
+                    sd_cap_pct = 25.0 if "25%" in sd_cap_choice else 30.0
+                with sd_c2:
+                    run_sd_btn = st.button("🧪 執行 24 組預註冊對決", key="btn_run_showdown", type="primary", use_container_width=True)
+
+                if run_sd_btn:
+                    sd_prog = st.progress(0.05, text="載入精選 42 檔低偏誤對照池...")
+                    core_42_dfs = batch_load_stock_data(
+                        list(DEFAULT_STOCK_POOL.keys()),
+                        start_date=compute_warmup_start_date(eval_start_used, WARMUP_CALENDAR_DAYS),
+                        end_date=end_str,
+                    )
+                    st.session_state["port_showdown_df"] = run_pre_registered_showdown(
+                        st.session_state["port_dfs"],
+                        w_cfg,
+                        bt_cfg,
+                        trend_config=trend_cfg,
+                        market_bull_map=market_bull_map,
+                        market_ret60_map=market_ret60_map,
+                        benchmark_df=st.session_state.get("port_bm_df"),
+                        oos_split_date=split_used,
+                        max_position_pct=sd_cap_pct,
+                        max_per_sector=int(max_per_sector),
+                        eval_start_date=eval_start_used,
+                        core_42_dfs=core_42_dfs,
+                        progress_callback=lambda p, msg: sd_prog.progress(min(max(p, 0.05), 0.99), text=msg),
+                    )
+                    sd_prog.empty()
+
+                if "port_showdown_df" in st.session_state and not st.session_state["port_showdown_df"].empty:
+                    sd_df = st.session_state["port_showdown_df"]
+                    st.dataframe(sd_df, use_container_width=True, hide_index=True, height=360)
+                    sd_csv = sd_df.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📥 匯出 24 組預註冊壓力對決完整數據 CSV",
+                        data=sd_csv,
+                        file_name=f"tw_quant_24combo_showdown_{eval_start_used}_{end_str}.csv",
+                        mime="text/csv",
+                        key="dl_showdown_csv",
+                    )
 
         # ---------------- P2: 5x5 二維鄰近參數穩健度熱力圖（低樣本自動灰階淡化） ----------------
         hm_c1, hm_c2, hm_c3 = st.columns([1.5, 1.2, 0.9], vertical_alignment="center")
@@ -1720,6 +2059,7 @@ with tab3:
                 max_position_pct=float(sz_args.get("max_position_pct", max_position_pct)),
                 max_per_sector=int(sz_args.get("max_per_sector", max_per_sector)),
                 progress_callback=lambda p, msg: hm_prog.progress(min(max(p, 0.05), 0.99), text=msg),
+                eval_start_date=eval_start_used,
             )
             st.session_state["port_heatmap_preset"] = target_hm_preset
             hm_prog.empty()
@@ -1780,6 +2120,7 @@ with tab3:
 
     render_methodology_disclosure(
         fee_discount=float(fee_discount),
+        min_fee_twd=float(min_fee_twd),
         slippage_pct=float(slippage_pct),
         market_sym=active_market_sym,
     )

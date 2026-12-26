@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -31,6 +32,7 @@ class BacktestConfig:
     initial_capital: float = 1_000_000.0
     position_pct: float = 100.0         # 單股回測單筆投入比例 (%)
     fee_discount: float = 0.28          # 券商手續費折數（2.8 折填 0.28）
+    min_fee_twd: float = 1.0            # 單筆最低手續費 (元)：數位券商零股優惠填 1，一般未優惠／整張低消填 20（填 0 為純比例無低消）
     slippage_pct: float = 0.1           # 單邊滑價 (%)
     # 大盤環境保護傘（台股加權指數 ^TWII 站上季線 60MA 才開新倉）
     use_market_filter: bool = True
@@ -90,6 +92,10 @@ class TradeRecord:
     alloc_pct: float = 0.0
     risk_budget_pct: float = 0.0
     sector: str = ""
+    # 實盤台幣損益與摩擦成本（考慮最低手續費低消、證交稅與滑價後之真實金額）
+    net_pnl_twd: float = 0.0
+    total_friction_twd: float = 0.0
+    equity_impact_pct: float = 0.0
 
     def priority_score(self) -> float:
         """
@@ -174,6 +180,198 @@ DEFAULT_OOS_SPLIT_DATE = "2025-01-01"
 MIN_RELIABLE_SAMPLE_SIZE = 30
 
 
+def compute_tw_order_fee(notional_twd: float, fee_discount: float, min_fee_twd: float = 1.0) -> float:
+    """計算台股單筆委託手續費：實務上無條件捨去小數並套用最低手續費低消（零股優惠 1 元／一般 20 元）。"""
+    if notional_twd <= 0:
+        return 0.0
+    raw_fee = notional_twd * 0.001425 * max(0.0, float(fee_discount))
+    if min_fee_twd <= 0:
+        return raw_fee
+    floor_fee = float(int(math.floor(raw_fee)))
+    return max(float(min_fee_twd), floor_fee)
+
+
+def compute_tw_sell_tax(sell_notional_twd: float, is_etf_flag: bool, integer_round: bool = True) -> float:
+    """計算台股賣出證交稅（普通股 0.3%、ETF 0.1%，實務無條件捨去至整數元）。"""
+    if sell_notional_twd <= 0:
+        return 0.0
+    tax_rate = 0.001 if is_etf_flag else 0.003
+    raw_tax = sell_notional_twd * tax_rate
+    return float(int(math.floor(raw_tax))) if integer_round else raw_tax
+
+
+def _fast_mtm_sell_proceeds(
+    shares: int,
+    mark_price: float,
+    fee_discount: float,
+    min_fee_twd: float,
+    slippage_pct: float,
+    is_etf_flag: bool,
+) -> float:
+    """高速純純量逐日清算市值計算（零 dict 配置，與 compute_tw_trade_cashflows['sell_proceeds_twd'] 100% 數值恆等，加速矩陣回測 5 倍）。"""
+    if shares <= 0 or mark_price <= 0:
+        return 0.0
+    slip = max(0.0, float(slippage_pct)) / 100.0
+    sell_notional = shares * mark_price * (1.0 - slip)
+    if sell_notional <= 0:
+        return 0.0
+    raw_fee = sell_notional * 0.001425 * max(0.0, float(fee_discount))
+    tax_rate = 0.001 if is_etf_flag else 0.003
+    if min_fee_twd > 0:
+        sell_fee = max(float(min_fee_twd), float(int(math.floor(raw_fee))))
+        sell_tax = float(int(math.floor(sell_notional * tax_rate)))
+    else:
+        sell_fee = raw_fee
+        sell_tax = sell_notional * tax_rate
+    return max(0.0, sell_notional - sell_fee - sell_tax)
+
+
+def compute_tw_trade_cashflows(
+    shares: int,
+    entry_price: float,
+    exit_price: float,
+    fee_discount: float = 0.28,
+    min_fee_twd: float = 1.0,
+    slippage_pct: float = 0.10,
+    is_etf_flag: bool = False,
+) -> Dict[str, float]:
+    """
+    精算台股整數股買進總成本、賣出淨拿回現金、真實台幣淨損益與總摩擦成本（含低消、稅、雙邊滑價）。
+    滿足會計恆等式：net_pnl_twd == sell_proceeds_twd - buy_cost_twd。
+    """
+    if shares <= 0 or entry_price <= 0:
+        return {
+            "buy_cost_twd": 0.0,
+            "sell_proceeds_twd": 0.0,
+            "net_pnl_twd": 0.0,
+            "net_return_pct": 0.0,
+            "buy_fee_twd": 0.0,
+            "sell_fee_twd": 0.0,
+            "sell_tax_twd": 0.0,
+            "total_friction_twd": 0.0,
+        }
+
+    slip = max(0.0, float(slippage_pct)) / 100.0
+    int_round = min_fee_twd > 0
+
+    exec_buy_px = entry_price * (1.0 + slip)
+    exec_sell_px = max(0.0, exit_price * (1.0 - slip))
+
+    buy_notional = shares * exec_buy_px
+    sell_notional = shares * exec_sell_px
+
+    buy_fee = compute_tw_order_fee(buy_notional, fee_discount, min_fee_twd)
+    sell_fee = compute_tw_order_fee(sell_notional, fee_discount, min_fee_twd)
+    sell_tax = compute_tw_sell_tax(sell_notional, is_etf_flag, integer_round=int_round)
+
+    buy_cost = buy_notional + buy_fee
+    sell_proceeds = max(0.0, sell_notional - sell_fee - sell_tax)
+    net_pnl = sell_proceeds - buy_cost
+    net_ret_pct = (net_pnl / buy_cost * 100.0) if buy_cost > 0 else 0.0
+
+    gross_pnl = shares * (exit_price - entry_price)
+    total_friction = max(0.0, gross_pnl - net_pnl)
+
+    return {
+        "buy_cost_twd": buy_cost,
+        "sell_proceeds_twd": sell_proceeds,
+        "net_pnl_twd": net_pnl,
+        "net_return_pct": net_ret_pct,
+        "buy_fee_twd": buy_fee,
+        "sell_fee_twd": sell_fee,
+        "sell_tax_twd": sell_tax,
+        "total_friction_twd": total_friction,
+    }
+
+
+def compute_risk_sized_shares(
+    account_equity: float,
+    available_cash: float,
+    entry_price: float,
+    stop_price: float,
+    risk_per_trade_pct: float = 1.0,
+    max_position_pct: float = 25.0,
+    fee_discount: float = 0.28,
+    min_fee_twd: float = 1.0,
+    slippage_pct: float = 0.10,
+    is_etf_flag: bool = False,
+    sizing_mode: str = "risk",
+    free_slots: int = 1,
+) -> Tuple[int, float, float]:
+    """
+    統一回測引擎與盤後掃描器的實盤整數股倉位計算器（含買賣手續費低消、證交稅與滑價）：
+    回傳: (買進整數股數 shares, 含買方手續費與滑價總投入成本 buy_cost_twd, 觸及初始停損時之實際台幣虧損風險 actual_risk_twd)
+    """
+    if entry_price <= 0 or account_equity <= 0 or available_cash <= 0:
+        return 0, 0.0, 0.0
+
+    slip = max(0.0, float(slippage_pct)) / 100.0
+    fee_rate = 0.001425 * max(0.0, float(fee_discount))
+    tax_rate = 0.001 if is_etf_flag else 0.003
+
+    exec_buy_px = entry_price * (1.0 + slip)
+    prop_unit_cost = exec_buy_px * (1.0 + fee_rate)
+    eff_stop_px = stop_price if (0 < stop_price < entry_price) else (entry_price * 0.93)
+    prop_unit_stop = eff_stop_px * (1.0 - slip) * (1.0 - fee_rate - tax_rate)
+
+    cap_twd = available_cash
+    if 0 < max_position_pct < 100.0:
+        cap_twd = min(cap_twd, account_equity * (max(max_position_pct, 1.0) / 100.0))
+    elif max_position_pct >= 100.0:
+        cap_twd = min(cap_twd, account_equity)
+
+    # 先扣除可能的最低手續費保底，避免加計 20 元低消後買進總額微幅超出現金上限
+    max_affordable_shares = int(max(0.0, cap_twd - max(0.0, min_fee_twd)) // exec_buy_px)
+    prop_cap_shares = int(cap_twd // prop_unit_cost)
+    cap_shares = min(max_affordable_shares, prop_cap_shares) if min_fee_twd > 0 else prop_cap_shares
+    if cap_shares < 1:
+        return 0, 0.0, 0.0
+
+    if sizing_mode == "risk":
+        # 單股停損距離保底 2.0%，防止極窄停損產生過度集中部位
+        per_share_risk = max(prop_unit_cost - prop_unit_stop, prop_unit_cost * 0.02)
+        risk_budget_twd = account_equity * (max(risk_per_trade_pct, 0.05) / 100.0)
+        raw_shares = int(risk_budget_twd // per_share_risk)
+        shares = min(raw_shares, cap_shares)
+        # 若啟用 20 元低消導致小額單加上雙邊低消後超出風險預算，微調縮減股數以嚴守風險上限
+        if shares > 1 and min_fee_twd > 1.0 and risk_budget_twd > 2.5 * min_fee_twd:
+            stop_cf = compute_tw_trade_cashflows(
+                shares, entry_price, eff_stop_px, fee_discount, min_fee_twd, slippage_pct, is_etf_flag
+            )
+            stop_loss_twd = max(0.0, -stop_cf["net_pnl_twd"])
+            if stop_loss_twd > risk_budget_twd + 1.0:
+                excess = stop_loss_twd - risk_budget_twd
+                trim = int(math.ceil(excess / per_share_risk))
+                shares = max(1, shares - trim)
+    else:
+        slots = max(1, int(free_slots))
+        target_twd = min(available_cash / slots, cap_twd)
+        shares_a = int(max(0.0, target_twd - max(0.0, min_fee_twd)) // exec_buy_px)
+        shares_b = int(target_twd // prop_unit_cost)
+        shares = min(shares_a, shares_b) if min_fee_twd > 0 else shares_b
+
+    if shares < 1:
+        return 0, 0.0, 0.0
+
+    stop_cf_final = compute_tw_trade_cashflows(
+        shares, entry_price, eff_stop_px, fee_discount, min_fee_twd, slippage_pct, is_etf_flag
+    )
+    buy_cost = stop_cf_final["buy_cost_twd"]
+    if buy_cost > available_cash + 1e-6:
+        while shares > 0 and buy_cost > available_cash + 1e-6:
+            shares -= 1
+            stop_cf_final = compute_tw_trade_cashflows(
+                shares, entry_price, eff_stop_px, fee_discount, min_fee_twd, slippage_pct, is_etf_flag
+            )
+            buy_cost = stop_cf_final["buy_cost_twd"]
+
+    if shares < 1:
+        return 0, 0.0, 0.0
+
+    actual_risk_twd = max(0.0, -stop_cf_final["net_pnl_twd"])
+    return shares, buy_cost, actual_risk_twd
+
+
 def _compute_benchmark_stats(
     equity_df: Optional[pd.DataFrame],
     years: float,
@@ -229,6 +427,68 @@ def _compute_benchmark_stats(
     }
 
 
+def _compute_equity_path_stats(
+    equity_df: Optional[pd.DataFrame],
+    initial_capital: float,
+) -> Dict[str, Any]:
+    """從逐日淨值曲線計算 Sharpe Ratio、曝險調整後 Active Sharpe 與最長水下未創新高交易日數 (Underwater Days)。"""
+    if equity_df is None or equity_df.empty or "equity" not in equity_df.columns:
+        return {
+            "sharpe_ratio": 0.0,
+            "active_sharpe_ratio": 0.0,
+            "max_underwater_days": 0,
+        }
+
+    eq_arr = pd.to_numeric(equity_df["equity"], errors="coerce").dropna().to_numpy(dtype=float)
+    if len(eq_arr) < 2:
+        return {
+            "sharpe_ratio": 0.0,
+            "active_sharpe_ratio": 0.0,
+            "max_underwater_days": 0,
+        }
+
+    base_cap = initial_capital if initial_capital > 0 else float(eq_arr[0])
+    full_path = np.concatenate(([base_cap], eq_arr))
+    prev_eq = full_path[:-1]
+    valid_mask = prev_eq > 0
+    daily_rets = np.zeros(len(eq_arr), dtype=float)
+    daily_rets[valid_mask] = (full_path[1:][valid_mask] - prev_eq[valid_mask]) / prev_eq[valid_mask]
+
+    std_all = float(np.std(daily_rets, ddof=1)) if len(daily_rets) > 2 else 0.0
+    sharpe_all = (float(np.mean(daily_rets)) / std_all * math.sqrt(252.0)) if std_all > 1e-12 else 0.0
+
+    # 曝險調整後 Sharpe：僅統計實際有部位曝險之交易日，避免長期空手現金稀釋波動與報酬意義
+    active_sharpe = sharpe_all
+    if "exposure_pct" in equity_df.columns and len(equity_df) == len(daily_rets):
+        exp_arr = pd.to_numeric(equity_df["exposure_pct"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        # 當日或前一日有持倉變動之活躍日
+        prev_exp = np.concatenate(([0.0], exp_arr[:-1]))
+        act_mask = (exp_arr > 0.01) | (prev_exp > 0.01)
+        act_rets = daily_rets[act_mask]
+        if len(act_rets) > 5:
+            std_act = float(np.std(act_rets, ddof=1))
+            active_sharpe = (float(np.mean(act_rets)) / std_act * math.sqrt(252.0)) if std_act > 1e-12 else 0.0
+
+    # 計算最長水下時間（從前波淨值最高峰跌落至重新創高之間的最長連續交易日數）
+    peak = base_cap
+    cur_uw = 0
+    max_uw = 0
+    for v in eq_arr:
+        if v >= peak - 1e-6:
+            peak = v
+            cur_uw = 0
+        else:
+            cur_uw += 1
+            if cur_uw > max_uw:
+                max_uw = cur_uw
+
+    return {
+        "sharpe_ratio": round(sharpe_all, 2),
+        "active_sharpe_ratio": round(active_sharpe, 2),
+        "max_underwater_days": int(max_uw),
+    }
+
+
 def _compute_summary_metrics(
     trades: List[TradeRecord],
     equity_df: pd.DataFrame,
@@ -264,6 +524,13 @@ def _compute_summary_metrics(
         mdd_pct = 0.0
         cagr_pct = 0.0
 
+    calmar_ratio = (
+        round(cagr_pct / abs(mdd_pct), 2)
+        if abs(mdd_pct) >= 0.05
+        else (99.99 if cagr_pct > 0 else 0.0)
+    )
+    path_stats = _compute_equity_path_stats(equity_df, initial_capital)
+
     bm_stats = _compute_benchmark_stats(equity_df, years, base_bm_equity=base_bm_equity)
     excess_ret = (
         round(total_return_pct - bm_stats["benchmark_return_pct"], 2)
@@ -276,13 +543,21 @@ def _compute_summary_metrics(
             "total_trades": 0,
             "win_rate_pct": 0.0,
             "profit_factor": 0.0,
+            "pct_profit_factor": 0.0,
             "expectancy_pct": 0.0,
+            "portfolio_expectancy_pct": 0.0,
+            "expectancy_twd": 0.0,
             "avg_win_pct": 0.0,
             "avg_loss_pct": 0.0,
             "avg_hold_days": 0.0,
             "total_return_pct": round(total_return_pct, 2),
             "cagr_pct": round(cagr_pct, 2),
             "mdd_pct": round(mdd_pct, 2),
+            "calmar_ratio": calmar_ratio,
+            **path_stats,
+            "max_consecutive_losses": 0,
+            "worst_trade_impact_pct": 0.0,
+            "total_friction_twd": 0.0,
             "final_equity": round(final_equity, 0),
             "low_sample": True,
             **bm_stats,
@@ -293,31 +568,178 @@ def _compute_summary_metrics(
     wins = rets[rets > 0]
     losses = rets[rets <= 0]
 
-    win_rate = len(wins) / n_trades * 100.0
-    gross_profit = float(np.sum(wins)) if len(wins) > 0 else 0.0
-    gross_loss = float(np.abs(np.sum(losses))) if len(losses) > 0 else 0.0
-    profit_factor = (
-        (gross_profit / gross_loss)
-        if gross_loss > 0
-        else (99.99 if gross_profit > 0 else 0.0)
+    gross_profit_pct = float(np.sum(wins)) if len(wins) > 0 else 0.0
+    gross_loss_pct = float(np.abs(np.sum(losses))) if len(losses) > 0 else 0.0
+    pct_pf = (
+        (gross_profit_pct / gross_loss_pct)
+        if gross_loss_pct > 0
+        else (99.99 if gross_profit_pct > 0 else 0.0)
     )
+
+    # 真實台幣金額賺賠比 (Dollar Profit Factor)：考量不同停損寬度之實際倉位金額與最低手續費低消
+    has_dollar_pnl = any(abs(t.net_pnl_twd) > 1e-6 for t in trades)
+    if has_dollar_pnl:
+        pnls = np.array([t.net_pnl_twd for t in trades], dtype=float)
+        win_twd = pnls[pnls > 0]
+        loss_twd = pnls[pnls <= 0]
+        win_rate = len(win_twd) / n_trades * 100.0
+        gp_twd = float(np.sum(win_twd)) if len(win_twd) > 0 else 0.0
+        gl_twd = float(np.abs(np.sum(loss_twd))) if len(loss_twd) > 0 else 0.0
+        dollar_pf = (gp_twd / gl_twd) if gl_twd > 0 else (99.99 if gp_twd > 0 else 0.0)
+        expectancy_twd = float(np.mean(pnls))
+        impacts = np.array([t.equity_impact_pct for t in trades], dtype=float)
+        port_exp_pct = float(np.mean(impacts))
+        worst_impact_pct = float(np.min(impacts)) if len(impacts) > 0 else 0.0
+        tot_friction = float(np.sum([t.total_friction_twd for t in trades]))
+        outcome_flags = [t.net_pnl_twd <= 0 for t in sorted(trades, key=lambda x: (x.exit_date, x.entry_date))]
+    else:
+        win_rate = len(wins) / n_trades * 100.0
+        dollar_pf = pct_pf
+        expectancy_twd = 0.0
+        port_exp_pct = float(np.mean(rets))
+        worst_impact_pct = float(np.min(rets)) if len(rets) > 0 else 0.0
+        tot_friction = 0.0
+        outcome_flags = [t.net_return_pct <= 0 for t in sorted(trades, key=lambda x: (x.exit_date, x.entry_date))]
+
+    max_loss_streak = 0
+    cur_streak = 0
+    for is_loss in outcome_flags:
+        if is_loss:
+            cur_streak += 1
+            if cur_streak > max_loss_streak:
+                max_loss_streak = cur_streak
+        else:
+            cur_streak = 0
 
     return {
         "total_trades": n_trades,
         "win_rate_pct": round(win_rate, 2),
-        "profit_factor": round(profit_factor, 2),
+        "profit_factor": round(dollar_pf, 2),
+        "pct_profit_factor": round(pct_pf, 2),
         "expectancy_pct": round(float(np.mean(rets)), 2),
+        "portfolio_expectancy_pct": round(port_exp_pct, 3),
+        "expectancy_twd": round(expectancy_twd, 0),
         "avg_win_pct": round(float(np.mean(wins)) if len(wins) > 0 else 0.0, 2),
         "avg_loss_pct": round(float(np.mean(losses)) if len(losses) > 0 else 0.0, 2),
         "avg_hold_days": round(float(np.mean([t.hold_days for t in trades])), 1),
         "total_return_pct": round(total_return_pct, 2),
         "cagr_pct": round(cagr_pct, 2),
         "mdd_pct": round(mdd_pct, 2),
+        "calmar_ratio": calmar_ratio,
+        **path_stats,
+        "max_consecutive_losses": int(max_loss_streak),
+        "worst_trade_impact_pct": round(worst_impact_pct, 2),
+        "total_friction_twd": round(tot_friction, 0),
         "final_equity": round(final_equity, 0),
         "low_sample": n_trades < MIN_RELIABLE_SAMPLE_SIZE,
         **bm_stats,
         "excess_return_pct": excess_ret,
     }
+
+
+def compute_annual_breakdown(
+    trades: List[TradeRecord],
+    equity_df: pd.DataFrame,
+    initial_capital: float,
+    bm_col_label: str = "0050報酬(%)",
+) -> pd.DataFrame:
+    """
+    從連續不中斷的資金曲線計算逐年績效拆解表（零冷啟動空窗、不強行切斷跨年波段持倉）：
+    - 嚴格滿足年度複利守恆：∏(1 + 年度策略報酬) = (1 + 全區間總報酬)。
+    - 明確區分兩種回撤定義（避免解讀混淆）：
+      1. 「年內獨立MDD(%)」：僅衡量該曆年內（以前一年底收盤淨值為起點）從年內高點回落的最深幅度。
+      2. 「跨年峰值DD(%)」：該曆年內相對「歷史全期最高峰（含跨年前高）」所處的水下最深回撤幅度。
+    """
+    if equity_df is None or equity_df.empty or "date" not in equity_df.columns:
+        return pd.DataFrame()
+
+    df_eq = equity_df.copy()
+    df_eq["year"] = df_eq["date"].astype(str).str[:4]
+    has_bm = "benchmark_equity" in df_eq.columns
+    has_exp = "exposure_pct" in df_eq.columns
+
+    trades_by_year: Dict[str, List[TradeRecord]] = {}
+    for tr in trades:
+        yr_k = str(tr.entry_date)[:4]
+        trades_by_year.setdefault(yr_k, []).append(tr)
+
+    prev_eq = float(initial_capital) if initial_capital > 0 else float(df_eq["equity"].iloc[0])
+    prev_bm = float(df_eq["benchmark_equity"].iloc[0]) if has_bm else 1.0
+    global_peak = prev_eq
+
+    rows: List[Dict[str, Any]] = []
+    for yr, grp in df_eq.groupby("year", sort=True):
+        eq_vals = pd.to_numeric(grp["equity"], errors="coerce").dropna().to_numpy(dtype=float)
+        if len(eq_vals) == 0:
+            continue
+        end_eq = float(eq_vals[-1])
+        yr_ret = ((end_eq - prev_eq) / prev_eq * 100.0) if prev_eq > 0 else 0.0
+
+        # 1. 年內獨立 MDD（以前一年底淨值 prev_eq 為基準起點，衡量純該年度內的高低落差）
+        intra_track = np.concatenate(([prev_eq], eq_vals))
+        intra_peak = np.maximum.accumulate(intra_track)
+        intra_mdd = float(((intra_track - intra_peak) / intra_peak * 100.0).min())
+
+        # 2. 跨年歷史峰值回撤（衡量該年水下最深點，全區間極值與組合總 MDD 100% 對齊）
+        global_dds = []
+        for v in eq_vals:
+            if v > global_peak:
+                global_peak = v
+            global_dds.append((v - global_peak) / global_peak * 100.0 if global_peak > 0 else 0.0)
+        global_yr_dd = float(min(global_dds)) if global_dds else 0.0
+
+        bm_ret = 0.0
+        if has_bm:
+            bm_vals = pd.to_numeric(grp["benchmark_equity"], errors="coerce").dropna().to_numpy(dtype=float)
+            if len(bm_vals) > 0 and prev_bm > 0:
+                end_bm = float(bm_vals[-1])
+                bm_ret = (end_bm - prev_bm) / prev_bm * 100.0
+                prev_bm = end_bm
+
+        yr_trades = trades_by_year.get(str(yr), [])
+        n_tr = len(yr_trades)
+        if n_tr > 0:
+            has_dlr = any(abs(t.net_pnl_twd) > 1e-6 for t in yr_trades)
+            if has_dlr:
+                wins_n = sum(1 for t in yr_trades if t.net_pnl_twd > 0)
+                gp = sum(t.net_pnl_twd for t in yr_trades if t.net_pnl_twd > 0)
+                gl = abs(sum(t.net_pnl_twd for t in yr_trades if t.net_pnl_twd <= 0))
+            else:
+                wins_n = sum(1 for t in yr_trades if t.net_return_pct > 0)
+                gp = sum(t.net_return_pct for t in yr_trades if t.net_return_pct > 0)
+                gl = abs(sum(t.net_return_pct for t in yr_trades if t.net_return_pct <= 0))
+            wr = round(wins_n / n_tr * 100.0, 1)
+            pf_yr = round(gp / gl, 2) if gl > 0 else (99.99 if gp > 0 else 0.0)
+        else:
+            wr = 0.0
+            pf_yr = 0.0
+
+        avg_exp = (
+            round(float(pd.to_numeric(grp["exposure_pct"], errors="coerce").fillna(0.0).mean()), 1)
+            if has_exp
+            else 0.0
+        )
+
+        row_item: Dict[str, Any] = {
+            "年度": str(yr),
+            "策略報酬(%)": round(yr_ret, 1),
+        }
+        if has_bm:
+            row_item[bm_col_label] = round(bm_ret, 1)
+            row_item["超額(%)"] = round(yr_ret - bm_ret, 1)
+        row_item["年內獨立MDD(%)"] = round(intra_mdd, 1)
+        row_item["跨年峰值DD(%)"] = round(global_yr_dd, 1)
+        row_item["新進筆數"] = n_tr
+        row_item["勝率(%)"] = wr
+        row_item["Dollar PF"] = pf_yr
+        if has_exp:
+            row_item["平均水位(%)"] = avg_exp
+        row_item["期末淨值"] = int(round(end_eq))
+        rows.append(row_item)
+
+        prev_eq = end_eq
+
+    return pd.DataFrame(rows)
 
 
 def compute_period_split_metrics(
@@ -415,8 +837,13 @@ def simulate_stock_trades(
     market_ret60_map: Optional[Dict[str, float]] = None,
     compute_equity: bool = True,
     precomputed_base_ind: Optional[pd.DataFrame] = None,
+    eval_start_date: Optional[str] = None,
 ) -> Dict:
-    """對單一檔台股執行指定純做多策略（順勢突破 或 W底突破）回測。"""
+    """
+    對單一檔台股執行指定純做多策略（順勢突破 或 W底突破）回測。
+    若傳入 eval_start_date（搭配含 200 日預暖機之 df），所有技術指標（MA60/RS60/箱型/W底）將於完整 df 上完成因果暖機，
+    並僅允許 signal_date >= eval_start_date 之訊號進場與計入資金曲線，徹底消滅回測期初冷啟動空手失真。
+    """
     clean_code = normalize_code(code)
     name = get_stock_name(clean_code)
     t_cfg = trend_config or TrendBreakoutConfig()
@@ -482,6 +909,8 @@ def simulate_stock_trades(
 
         for sig in triggered_trend:
             sig_idx = sig.signal_idx
+            if eval_start_date and str(sig.signal_date) < eval_start_date:
+                continue
             if sig_idx <= occupied_until_idx:
                 continue
             if (
@@ -551,7 +980,7 @@ def simulate_stock_trades(
                 else 7.0
             )
 
-            highest_close = closes[entry_idx]
+            highest_close = max(raw_entry, float(closes[entry_idx]))
             exit_idx = n - 1
             raw_exit = float(closes[n - 1])
             exit_reason = "持倉中 (順勢續抱)"
@@ -657,6 +1086,8 @@ def simulate_stock_trades(
             if sig_idx is None or sig_idx <= occupied_until_idx:
                 continue
             sig_d = pat.breakout_date or str(dates[sig_idx])
+            if eval_start_date and str(sig_d) < eval_start_date:
+                continue
             if (
                 bt_config.use_market_filter
                 and market_bull_map is not None
@@ -715,7 +1146,7 @@ def simulate_stock_trades(
             )
 
             target_price = pat.measured_target(bt_config.target_multiplier)
-            highest_close = closes[entry_idx]
+            highest_close = max(raw_entry, float(closes[entry_idx]))
             exit_idx = n - 1
             raw_exit = float(closes[n - 1])
             exit_reason = "持倉中 (未平倉)"
@@ -826,48 +1257,145 @@ def simulate_stock_trades(
             "split_metrics": {},
         }
 
-    # 計算逐日淨值與回撤曲線
-    equity = np.full(n, bt_config.initial_capital, dtype=float)
+    # 計算逐日淨值與回撤曲線（若設定 eval_start_date 則僅在正式評估區間內計入淨值與買進持有基準）
+    eval_start_idx = 0
+    if eval_start_date:
+        ge_indices = np.where(dates >= str(eval_start_date))[0]
+        if len(ge_indices) == 0:
+            empty_eq = pd.DataFrame()
+            return {
+                "code": clean_code,
+                "name": name,
+                "strategy_type": bt_config.strategy_type,
+                "trades": [],
+                "patterns": triggered_w,
+                "forming_patterns": forming_w,
+                "trend_signals": triggered_trend,
+                "near_trend_signal": near_trend,
+                "indicator_df": ind_df,
+                "pending_latest_signals": pending_latest_signals,
+                "skipped_limit_up": skipped_limit_up,
+                "skipped_chase": skipped_chase,
+                "skipped_bear_market": skipped_bear_market,
+                "equity_df": empty_eq,
+                "annual_df": pd.DataFrame(),
+                "metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
+                "split_metrics": compute_period_split_metrics(
+                    [], empty_eq, bt_config.initial_capital, split_date=oos_split_date
+                ),
+            }
+        eval_start_idx = int(ge_indices[0])
+
+    n_eval = n - eval_start_idx
+    equity = np.full(n_eval, bt_config.initial_capital, dtype=float)
     cash = bt_config.initial_capital
     pos_frac = min(max(bt_config.position_pct / 100.0, 0.01), 1.0)
+    etf_flag = is_etf(clean_code)
 
-    trade_map = {tr.entry_idx: tr for tr in trades}
-    active_tr: Optional[TradeRecord] = None
+    trade_map = {tr.entry_idx: idx_t for idx_t, tr in enumerate(trades) if tr.entry_idx >= eval_start_idx}
+    active_tr_pos: Optional[int] = None
+    active_shares: int = 0
     allocated_capital = 0.0
     unit_entry_cost = 1.0
 
-    for i in range(n):
-        if active_tr is None and i in trade_map:
-            active_tr = trade_map[i]
-            allocated_capital = cash * pos_frac
-            cash -= allocated_capital
-            exec_buy = active_tr.entry_price * (1.0 + slip)
-            unit_entry_cost = exec_buy * (1.0 + buy_fee_rate)
+    for rel_i in range(n_eval):
+        i = eval_start_idx + rel_i
+        if active_tr_pos is None and i in trade_map:
+            t_pos = trade_map[i]
+            cur_tr = trades[t_pos]
+            budget_twd = cash * pos_frac
+            exec_buy_px = cur_tr.entry_price * (1.0 + slip)
+            cand_shares = int(max(0.0, budget_twd - max(0.0, bt_config.min_fee_twd)) // exec_buy_px) if exec_buy_px > 0 else 0
+            if cand_shares >= 1:
+                cf = compute_tw_trade_cashflows(
+                    cand_shares,
+                    cur_tr.entry_price,
+                    cur_tr.exit_price,
+                    fee_discount=bt_config.fee_discount,
+                    min_fee_twd=bt_config.min_fee_twd,
+                    slippage_pct=bt_config.slippage_pct,
+                    is_etf_flag=etf_flag,
+                )
+                while cand_shares > 1 and cf["buy_cost_twd"] > cash + 1e-6:
+                    cand_shares -= 1
+                    cf = compute_tw_trade_cashflows(
+                        cand_shares,
+                        cur_tr.entry_price,
+                        cur_tr.exit_price,
+                        fee_discount=bt_config.fee_discount,
+                        min_fee_twd=bt_config.min_fee_twd,
+                        slippage_pct=bt_config.slippage_pct,
+                        is_etf_flag=etf_flag,
+                    )
+                if cf["buy_cost_twd"] <= cash + 1e-6:
+                    active_shares = cand_shares
+                    allocated_capital = cf["buy_cost_twd"]
+                    eq_before = max(cash, 1.0)
+                    cash -= allocated_capital
+                    trades[t_pos] = replace(
+                        cur_tr,
+                        shares=cand_shares,
+                        alloc_capital=round(allocated_capital, 0),
+                        alloc_pct=round(allocated_capital / eq_before * 100.0, 1),
+                        net_return_pct=round(cf["net_return_pct"], 2),
+                        net_pnl_twd=round(cf["net_pnl_twd"], 0),
+                        total_friction_twd=round(cf["total_friction_twd"], 0),
+                        equity_impact_pct=round(cf["net_pnl_twd"] / eq_before * 100.0, 2),
+                    )
+                    active_tr_pos = t_pos
+                else:
+                    active_shares = 0
+            if active_tr_pos is None:
+                # 極小資金測試向下相容比例模式
+                active_tr_pos = t_pos
+                active_shares = 0
+                allocated_capital = budget_twd
+                cash -= allocated_capital
+                unit_entry_cost = exec_buy_px * (1.0 + buy_fee_rate)
 
-        if active_tr is not None:
+        if active_tr_pos is not None:
+            active_tr = trades[active_tr_pos]
             if i == active_tr.exit_idx:
-                settled_value = allocated_capital * (1.0 + active_tr.net_return_pct / 100.0)
+                if active_shares >= 1:
+                    settled_value = allocated_capital + active_tr.net_pnl_twd
+                else:
+                    settled_value = allocated_capital * (1.0 + active_tr.net_return_pct / 100.0)
                 if not active_tr.is_open:
                     cash += settled_value
-                    equity[i] = cash
-                    active_tr = None
+                    equity[rel_i] = cash
+                    active_tr_pos = None
+                    active_shares = 0
                     allocated_capital = 0.0
                 else:
-                    equity[i] = cash + settled_value
+                    equity[rel_i] = cash + settled_value
             else:
-                mtm_sell = closes[i] * (1.0 - slip) * (1.0 - sell_fee_rate - tax_rate)
-                mtm_value = allocated_capital * (mtm_sell / unit_entry_cost)
-                equity[i] = cash + mtm_value
+                if active_shares >= 1:
+                    mtm_cf = compute_tw_trade_cashflows(
+                        active_shares,
+                        active_tr.entry_price,
+                        float(closes[i]),
+                        fee_discount=bt_config.fee_discount,
+                        min_fee_twd=bt_config.min_fee_twd,
+                        slippage_pct=bt_config.slippage_pct,
+                        is_etf_flag=etf_flag,
+                    )
+                    equity[rel_i] = cash + mtm_cf["sell_proceeds_twd"]
+                else:
+                    mtm_sell = closes[i] * (1.0 - slip) * (1.0 - sell_fee_rate - tax_rate)
+                    mtm_value = allocated_capital * (mtm_sell / unit_entry_cost)
+                    equity[rel_i] = cash + mtm_value
         else:
-            equity[i] = cash
+            equity[rel_i] = cash
 
+    dates_eval = dates[eval_start_idx:]
+    closes_eval = closes[eval_start_idx:]
     running_peak = np.maximum.accumulate(equity)
     drawdown_pct = (equity - running_peak) / running_peak * 100.0
-    benchmark_equity = bt_config.initial_capital * (closes / closes[0])
+    benchmark_equity = bt_config.initial_capital * (closes_eval / closes_eval[0])
 
     equity_df = pd.DataFrame(
         {
-            "date": dates,
+            "date": dates_eval,
             "equity": np.round(equity, 0),
             "drawdown_pct": np.round(drawdown_pct, 2),
             "benchmark_equity": np.round(benchmark_equity, 0),
@@ -877,6 +1405,9 @@ def simulate_stock_trades(
     metrics = _compute_summary_metrics(trades, equity_df, bt_config.initial_capital)
     split_metrics = compute_period_split_metrics(
         trades, equity_df, bt_config.initial_capital, split_date=oos_split_date
+    )
+    annual_df = compute_annual_breakdown(
+        trades, equity_df, bt_config.initial_capital, bm_col_label=f"{clean_code} B&H(%)"
     )
 
     return {
@@ -894,6 +1425,7 @@ def simulate_stock_trades(
         "skipped_chase": skipped_chase,
         "skipped_bear_market": skipped_bear_market,
         "equity_df": equity_df,
+        "annual_df": annual_df,
         "metrics": metrics,
         "split_metrics": split_metrics,
     }
@@ -905,6 +1437,7 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
         return pd.DataFrame()
 
     has_sizing = any(t.shares > 0 for t in trades)
+    has_pnl = any(abs(t.net_pnl_twd) > 1e-6 for t in trades)
     rows = []
     for idx, t in enumerate(trades, start=1):
         if compact_mobile:
@@ -916,6 +1449,8 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
             }
             if has_sizing:
                 row_c["股數(倉位%)"] = f"{t.shares:,}股 ({t.alloc_pct:.1f}%)"
+            if has_pnl:
+                row_c["淨損益(元)"] = f"{int(round(t.net_pnl_twd)):+,}"
             row_c["淨報酬(%)"] = t.net_return_pct
             row_c["天數"] = t.hold_days
             row_c["出場原因"] = t.exit_reason
@@ -945,6 +1480,10 @@ def trades_to_dataframe(trades: List[TradeRecord], compact_mobile: bool = False)
                 row["投入金額(TWD)"] = int(round(t.alloc_capital))
                 row["佔總淨值(%)"] = t.alloc_pct
                 row["單筆風險(%)"] = t.risk_budget_pct
+            if has_pnl:
+                row["淨損益(TWD)"] = int(round(t.net_pnl_twd))
+                row["摩擦稅費滑價(TWD)"] = int(round(t.total_friction_twd))
+                row["對總淨值貢獻(%)"] = t.equity_impact_pct
             if t.w_pattern is not None:
                 row["左腳日期"] = t.w_pattern.l1_date
                 row["左腳低點"] = round(t.w_pattern.l1_low, 2)
@@ -1007,58 +1546,79 @@ def run_portfolio_backtest(
     precomputed_base_map: Optional[Dict[str, pd.DataFrame]] = None,
     precomputed_close_lookup: Optional[Dict[str, Dict[str, float]]] = None,
     precomputed_sorted_dates: Optional[List[str]] = None,
+    eval_start_date: Optional[str] = None,
+    precomputed_all_trades: Optional[List[TradeRecord]] = None,
 ) -> Dict:
     """
     多檔股票池實盤級組合回測：
-    - 支援「固定風險反推股數（依進場價至初始停損價距離 + 台股稅費滑價反推整數股數）」與「等權空位」兩種資金管理模式。
-    - 支援「最多同時持倉 N 檔」、「單檔最高倉位 % 上限」與「同產業集中度上限（防半導體／金融訊號群聚重疊）」。
+    - 支援 eval_start_date 預暖機無空窗回測（技術指標先以回測前 200 日暖機，僅於 eval_start_date 起進場與計價）。
+    - 支援真實台股最低手續費低消（1 元零股優惠 / 20 元一般低消）、證交稅與單邊滑價之台幣現金流精算與 Dollar PF。
+    - 支援「固定風險反推股數」與「等權空位」、「最多同時持倉 N 檔」、「單檔最高倉位 %」與「同產業集中度上限」。
     """
     all_trades: List[TradeRecord] = []
     per_stock_rows = []
     all_dates_set = set()
 
-    for code, df in stock_dfs.items():
-        if df is None or df.empty:
-            continue
-        res = simulate_stock_trades(
-            code,
-            df,
-            w_config,
-            bt_config,
-            trend_config=trend_config,
-            market_bull_map=market_bull_map,
-            oos_split_date=oos_split_date,
-            market_ret60_map=market_ret60_map,
-            compute_equity=include_per_stock_table,
-            precomputed_base_ind=(
-                precomputed_base_map.get(code) if precomputed_base_map is not None else None
-            ),
-        )
-        st_trades: List[TradeRecord] = res["trades"]
-        all_trades.extend(st_trades)
+    if precomputed_all_trades is not None:
+        all_trades = [
+            tr
+            for tr in precomputed_all_trades
+            if (not eval_start_date or str(tr.signal_date) >= eval_start_date)
+        ]
         if precomputed_sorted_dates is None:
-            all_dates_set.update(df["date"].astype(str).tolist())
-
-        if include_per_stock_table:
-            m = res["metrics"]
-            per_stock_rows.append(
-                {
-                    "標的": f"{res['code']} {res['name']}",
-                    "產業": get_stock_sector(res["code"]),
-                    "交易數": m["total_trades"],
-                    "策略報酬(%)": m["total_return_pct"],
-                    "買進持有(%)": m["benchmark_return_pct"],
-                    "勝率(%)": m["win_rate_pct"],
-                    "單筆期望值(%)": m["expectancy_pct"],
-                    "賺賠比": m["profit_factor"],
-                    "均持天數": m["avg_hold_days"],
-                }
+            for df in stock_dfs.values():
+                if df is not None and not df.empty:
+                    all_dates_set.update(df["date"].astype(str).tolist())
+    else:
+        for code, df in stock_dfs.items():
+            if df is None or df.empty:
+                continue
+            res = simulate_stock_trades(
+                code,
+                df,
+                w_config,
+                bt_config,
+                trend_config=trend_config,
+                market_bull_map=market_bull_map,
+                oos_split_date=oos_split_date,
+                market_ret60_map=market_ret60_map,
+                compute_equity=include_per_stock_table,
+                precomputed_base_ind=(
+                    precomputed_base_map.get(code) if precomputed_base_map is not None else None
+                ),
+                eval_start_date=eval_start_date,
             )
+            st_trades: List[TradeRecord] = res["trades"]
+            all_trades.extend(st_trades)
+            if precomputed_sorted_dates is None:
+                all_dates_set.update(df["date"].astype(str).tolist())
 
-    # 同一進場日若有多檔訊號，優先挑選「量比最強、箱幅最緊密」的標的，不再依股票代碼數字順序盲挑
-    all_trades.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
-    sorted_dates = (
+            if include_per_stock_table:
+                m = res["metrics"]
+                per_stock_rows.append(
+                    {
+                        "標的": f"{res['code']} {res['name']}",
+                        "產業": get_stock_sector(res["code"]),
+                        "交易數": m["total_trades"],
+                        "策略報酬(%)": m["total_return_pct"],
+                        "買進持有(%)": m["benchmark_return_pct"],
+                        "勝率(%)": m["win_rate_pct"],
+                        "單筆期望值(%)": m["expectancy_pct"],
+                        "賺賠比(Dollar PF)": m["profit_factor"],
+                        "均持天數": m["avg_hold_days"],
+                    }
+                )
+
+        # 同一進場日若有多檔訊號，優先挑選「量比最強、箱幅最緊密、RS領先」的標的，不再依股票代碼數字順序盲挑
+        all_trades.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
+
+    raw_sorted_dates = (
         precomputed_sorted_dates if precomputed_sorted_dates is not None else sorted(all_dates_set)
+    )
+    sorted_dates = (
+        [d for d in raw_sorted_dates if str(d) >= eval_start_date]
+        if eval_start_date
+        else list(raw_sorted_dates)
     )
 
     empty_sizing_summary = {
@@ -1066,8 +1626,11 @@ def run_portfolio_backtest(
         "risk_per_trade_pct": risk_per_trade_pct,
         "max_position_pct": max_position_pct,
         "max_per_sector": max_per_sector,
+        "min_fee_twd": bt_config.min_fee_twd,
+        "slippage_pct": bt_config.slippage_pct,
         "avg_exposure_pct": 0.0,
         "avg_alloc_pct": 0.0,
+        "avg_alloc_twd": 0.0,
         "avg_risk_pct": 0.0,
         "skipped_max_pos": 0,
         "skipped_sector_cap": 0,
@@ -1084,6 +1647,7 @@ def run_portfolio_backtest(
             "portfolio_trades": [],
             "per_stock_df": pd.DataFrame(),
             "equity_df": empty_eq,
+            "annual_df": pd.DataFrame(),
             "benchmark_label": benchmark_label,
             "all_sample_metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
             "portfolio_metrics": _compute_summary_metrics([], empty_eq, bt_config.initial_capital),
@@ -1103,11 +1667,9 @@ def run_portfolio_backtest(
 
     entries_by_date: Dict[str, List[TradeRecord]] = {}
     for tr in all_trades:
-        entries_by_date.setdefault(tr.entry_date, []).append(tr)
+        if not eval_start_date or str(tr.entry_date) >= eval_start_date:
+            entries_by_date.setdefault(tr.entry_date, []).append(tr)
 
-    buy_fee_rate = 0.001425 * bt_config.fee_discount
-    sell_fee_rate = 0.001425 * bt_config.fee_discount
-    slip = bt_config.slippage_pct / 100.0
     min_order_twd = min(5_000.0, bt_config.initial_capital * 0.02)
 
     max_slots = max(1, int(max_positions))
@@ -1127,18 +1689,23 @@ def run_portfolio_backtest(
         for slot in active_slots:
             tr: TradeRecord = slot["trade"]
             if cur_date >= tr.exit_date and not tr.is_open:
-                settled = slot["alloc"] * (1.0 + tr.net_return_pct / 100.0)
-                cash += settled
+                cash += slot["sell_proceeds"]
             else:
                 remaining_slots.append(slot)
         active_slots = remaining_slots
 
         if cur_date in entries_by_date:
-            # 以開盤前已知之昨日收盤市值估算當下總淨值（零盤中未來函數）
-            prior_open_val = sum(
-                s["alloc"] * (s["last_close"] / s["trade"].entry_price if s["trade"].entry_price > 0 else 1.0)
-                for s in active_slots
-            )
+            # 以開盤前已知之昨日收盤淨清算市值估算當下總淨值（零盤中未來函數）
+            prior_open_val = 0.0
+            for s in active_slots:
+                prior_open_val += _fast_mtm_sell_proceeds(
+                    s["shares"],
+                    s["last_close"],
+                    bt_config.fee_discount,
+                    bt_config.min_fee_twd,
+                    bt_config.slippage_pct,
+                    s["is_etf"],
+                )
             cur_equity = max(cash + prior_open_val, 1.0)
 
             for tr in entries_by_date[cur_date]:
@@ -1155,44 +1722,45 @@ def run_portfolio_backtest(
                         skipped_sector_cap += 1
                         continue
 
-                tax_rate = 0.001 if is_etf(tr.code) else 0.003
-                unit_entry_cost = tr.entry_price * (1.0 + slip) * (1.0 + buy_fee_rate)
-                if unit_entry_cost <= 0:
-                    continue
-
+                etf_flag = is_etf(tr.code)
                 stop_px = tr.initial_stop_price if tr.initial_stop_price > 0 else tr.entry_price * 0.93
-                unit_stop_proceeds = stop_px * (1.0 - slip) * (1.0 - sell_fee_rate - tax_rate)
+                shares, alloc, actual_risk_twd = compute_risk_sized_shares(
+                    account_equity=cur_equity,
+                    available_cash=cash,
+                    entry_price=tr.entry_price,
+                    stop_price=stop_px,
+                    risk_per_trade_pct=risk_per_trade_pct,
+                    max_position_pct=max_position_pct,
+                    fee_discount=bt_config.fee_discount,
+                    min_fee_twd=bt_config.min_fee_twd,
+                    slippage_pct=bt_config.slippage_pct,
+                    is_etf_flag=etf_flag,
+                    sizing_mode=sizing_mode,
+                    free_slots=max_slots - len(active_slots),
+                )
 
-                if sizing_mode == "risk":
-                    # 單股停損距離下限保底 2.0%，防止極窄停損產生過度集中槓桿
-                    per_share_risk = max(
-                        unit_entry_cost - unit_stop_proceeds,
-                        unit_entry_cost * 0.02,
-                    )
-                    risk_budget_twd = cur_equity * (max(risk_per_trade_pct, 0.05) / 100.0)
-                    raw_shares = int(risk_budget_twd // per_share_risk)
-                    cap_twd = min(cur_equity * (max(max_position_pct, 1.0) / 100.0), cash)
-                    cap_shares = int(cap_twd // unit_entry_cost)
-                    shares = min(raw_shares, cap_shares)
-                else:
-                    free_slots = max_slots - len(active_slots)
-                    target_twd = (cash / free_slots) if free_slots > 0 else 0.0
-                    if 0 < max_position_pct < 100.0:
-                        target_twd = min(target_twd, cur_equity * (max_position_pct / 100.0), cash)
-                    shares = int(target_twd // unit_entry_cost)
-
-                if shares < 1:
+                if shares < 1 or alloc < min_order_twd or alloc > cash + 1e-6:
                     skipped_cash += 1
                     continue
 
-                alloc = shares * unit_entry_cost
-                if alloc < min_order_twd or alloc > cash + 1e-6:
+                trade_cf = compute_tw_trade_cashflows(
+                    shares=shares,
+                    entry_price=tr.entry_price,
+                    exit_price=tr.exit_price,
+                    fee_discount=bt_config.fee_discount,
+                    min_fee_twd=bt_config.min_fee_twd,
+                    slippage_pct=bt_config.slippage_pct,
+                    is_etf_flag=etf_flag,
+                )
+                alloc = trade_cf["buy_cost_twd"]
+                if alloc > cash + 1e-6:
                     skipped_cash += 1
                     continue
 
-                actual_risk_twd = shares * max(0.0, unit_entry_cost - unit_stop_proceeds)
                 actual_risk_pct = round(actual_risk_twd / cur_equity * 100.0, 2)
                 actual_alloc_pct = round(alloc / cur_equity * 100.0, 1)
+                net_pnl_twd = trade_cf["net_pnl_twd"]
+                eq_impact_pct = round(net_pnl_twd / cur_equity * 100.0, 2)
 
                 sized_tr = replace(
                     tr,
@@ -1201,34 +1769,49 @@ def run_portfolio_backtest(
                     alloc_pct=actual_alloc_pct,
                     risk_budget_pct=actual_risk_pct,
                     sector=sec,
+                    net_return_pct=round(trade_cf["net_return_pct"], 2),
+                    net_pnl_twd=round(net_pnl_twd, 0),
+                    total_friction_twd=round(trade_cf["total_friction_twd"], 0),
+                    equity_impact_pct=eq_impact_pct,
                 )
 
                 cash -= alloc
                 active_slots.append(
                     {
                         "trade": sized_tr,
+                        "shares": shares,
                         "alloc": alloc,
+                        "sell_proceeds": trade_cf["sell_proceeds_twd"],
                         "last_close": sized_tr.entry_price,
                         "sector": sec,
+                        "is_etf": etf_flag,
                     }
                 )
                 executed_portfolio_trades.append(sized_tr)
 
         open_val = 0.0
+        raw_mkt_val = 0.0
         for slot in active_slots:
             tr = slot["trade"]
             c_map = close_lookup.get(tr.code, {})
             if cur_date in c_map:
                 slot["last_close"] = c_map[cur_date]
+            raw_mkt_val += slot["shares"] * slot["last_close"]
             if cur_date == tr.exit_date and tr.is_open:
-                open_val += slot["alloc"] * (1.0 + tr.net_return_pct / 100.0)
+                open_val += slot["sell_proceeds"]
             else:
-                gross_ratio = slot["last_close"] / tr.entry_price if tr.entry_price > 0 else 1.0
-                open_val += slot["alloc"] * gross_ratio
+                open_val += _fast_mtm_sell_proceeds(
+                    slot["shares"],
+                    slot["last_close"],
+                    bt_config.fee_discount,
+                    bt_config.min_fee_twd,
+                    bt_config.slippage_pct,
+                    slot["is_etf"],
+                )
 
         tot_eq_today = cash + open_val
         equity_series[idx] = tot_eq_today
-        exposure_series[idx] = (open_val / tot_eq_today * 100.0) if tot_eq_today > 0 else 0.0
+        exposure_series[idx] = (raw_mkt_val / tot_eq_today * 100.0) if tot_eq_today > 0 else 0.0
 
     running_peak = np.maximum.accumulate(equity_series)
     dd_series = (equity_series - running_peak) / running_peak * 100.0
@@ -1269,6 +1852,13 @@ def run_portfolio_backtest(
         bt_config.initial_capital,
         split_date=oos_split_date,
     )
+    bm_short_col = "0050報酬(%)" if "0050" in eff_bm_label else "大盤報酬(%)"
+    annual_df = compute_annual_breakdown(
+        executed_portfolio_trades,
+        equity_df,
+        bt_config.initial_capital,
+        bm_col_label=bm_short_col,
+    )
 
     per_stock_df = pd.DataFrame(per_stock_rows)
     if not per_stock_df.empty:
@@ -1281,9 +1871,16 @@ def run_portfolio_backtest(
         "risk_per_trade_pct": risk_per_trade_pct,
         "max_position_pct": max_position_pct,
         "max_per_sector": max_per_sector,
+        "min_fee_twd": bt_config.min_fee_twd,
+        "slippage_pct": bt_config.slippage_pct,
         "avg_exposure_pct": round(float(np.mean(exposure_series)), 1) if len(exposure_series) > 0 else 0.0,
         "avg_alloc_pct": (
             round(float(np.mean([t.alloc_pct for t in executed_portfolio_trades])), 1)
+            if executed_portfolio_trades
+            else 0.0
+        ),
+        "avg_alloc_twd": (
+            round(float(np.mean([t.alloc_capital for t in executed_portfolio_trades])), 0)
             if executed_portfolio_trades
             else 0.0
         ),
@@ -1302,6 +1899,7 @@ def run_portfolio_backtest(
         "portfolio_trades": executed_portfolio_trades,
         "per_stock_df": per_stock_df,
         "equity_df": equity_df,
+        "annual_df": annual_df,
         "benchmark_label": eff_bm_label,
         "all_sample_metrics": all_sample_metrics,
         "portfolio_metrics": portfolio_metrics,
@@ -1365,6 +1963,7 @@ def run_parameter_heatmap(
     max_position_pct: float = 25.0,
     max_per_sector: int = 2,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    eval_start_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     計算 5x5 二維鄰近參數穩健度熱力圖（預設檢驗樣本外 OOS 是否為穩健高原或單點過擬合孤峰）。
@@ -1495,6 +2094,7 @@ def run_parameter_heatmap(
                 precomputed_base_map=shared_base_map,
                 precomputed_close_lookup=shared_close_lookup,
                 precomputed_sorted_dates=shared_sorted_dates,
+                eval_start_date=eval_start_date,
             )
             sp = sub_res["split_metrics"]
             row_cells.append(
@@ -1563,3 +2163,411 @@ def run_parameter_heatmap(
             "active_oos_trades": active_oos_trades,
         },
     }
+
+
+def _extract_year_ret(annual_df: pd.DataFrame, target_year: str) -> Optional[float]:
+    if annual_df is None or annual_df.empty or "年度" not in annual_df.columns:
+        return None
+    sub = annual_df[annual_df["年度"].astype(str) == str(target_year)]
+    if sub.empty:
+        return None
+    return float(sub["策略報酬(%)"].iloc[0])
+
+
+def run_exit_mode_comparison(
+    stock_dfs: Dict[str, pd.DataFrame],
+    w_config: WBottomConfig,
+    bt_config: BacktestConfig,
+    trend_config: Optional[TrendBreakoutConfig] = None,
+    max_positions: int = 5,
+    market_bull_map: Optional[Dict[str, bool]] = None,
+    market_ret60_map: Optional[Dict[str, float]] = None,
+    benchmark_df: Optional[pd.DataFrame] = None,
+    oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
+    sizing_mode: str = "risk",
+    risk_per_trade_pct: float = 1.0,
+    max_position_pct: float = 25.0,
+    max_per_sector: int = 2,
+    eval_start_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """
+    針對同一組進場與風控設定，並排對決「M 日低點通道出場（15/20/25日）」與「ATR 吊燈移動停損（3.0/3.5/4.0×ATR）」：
+    特別檢視 2022 空頭年、2024 震盪輪動年、OOS 樣本外、Calmar 與最長水下天數。
+    """
+    t_base = trend_config or TrendBreakoutConfig()
+    shared_base_map: Optional[Dict[str, pd.DataFrame]] = None
+    if bt_config.strategy_type == "trend":
+        shared_base_map = {
+            code: compute_trend_indicators(df, t_base)
+            for code, df in stock_dfs.items()
+            if df is not None and not df.empty
+        }
+
+    shared_close_lookup: Dict[str, Dict[str, float]] = {}
+    shared_dates_set = set()
+    for code, df in stock_dfs.items():
+        if df is not None and not df.empty:
+            c_clean = normalize_code(code)
+            d_list = df["date"].astype(str).tolist()
+            shared_dates_set.update(d_list)
+            shared_close_lookup[c_clean] = dict(zip(d_list, df["close"].astype(float)))
+    shared_sorted_dates = sorted(shared_dates_set)
+
+    variants = [
+        ("📉 15日低點通道", replace(t_base, exit_lookback=15), replace(bt_config, main_exit_mode="channel", use_channel_exit=True)),
+        ("📉 20日低點通道", replace(t_base, exit_lookback=20), replace(bt_config, main_exit_mode="channel", use_channel_exit=True)),
+        ("📉 25日低點通道", replace(t_base, exit_lookback=25), replace(bt_config, main_exit_mode="channel", use_channel_exit=True)),
+        ("🕯️ ATR吊燈 3.0×", t_base, replace(bt_config, main_exit_mode="atr_trail", atr_trail_multiplier=3.0)),
+        ("🕯️ ATR吊燈 3.5×", t_base, replace(bt_config, main_exit_mode="atr_trail", atr_trail_multiplier=3.5)),
+        ("🕯️ ATR吊燈 4.0×", t_base, replace(bt_config, main_exit_mode="atr_trail", atr_trail_multiplier=4.0)),
+    ]
+
+    rows: List[Dict[str, Any]] = []
+    for label, t_sub, bt_sub in variants:
+        is_cur = (
+            (bt_config.main_exit_mode == "channel" and bt_sub.main_exit_mode == "channel" and t_base.exit_lookback == t_sub.exit_lookback)
+            or (bt_config.main_exit_mode == "atr_trail" and bt_sub.main_exit_mode == "atr_trail" and abs(bt_config.atr_trail_multiplier - bt_sub.atr_trail_multiplier) < 1e-6)
+        )
+        res = run_portfolio_backtest(
+            stock_dfs,
+            w_config,
+            bt_sub,
+            trend_config=t_sub,
+            max_positions=max_positions,
+            market_bull_map=market_bull_map,
+            benchmark_df=benchmark_df,
+            oos_split_date=oos_split_date,
+            sizing_mode=sizing_mode,
+            risk_per_trade_pct=risk_per_trade_pct,
+            max_position_pct=max_position_pct,
+            max_per_sector=max_per_sector,
+            market_ret60_map=market_ret60_map,
+            include_per_stock_table=False,
+            precomputed_base_map=shared_base_map,
+            precomputed_close_lookup=shared_close_lookup,
+            precomputed_sorted_dates=shared_sorted_dates,
+            eval_start_date=eval_start_date,
+        )
+        pm = res["portfolio_metrics"]
+        oos = res["split_metrics"]["oos"]
+        ann = res["annual_df"]
+        sz = res["sizing_summary"]
+        r22 = _extract_year_ret(ann, "2022")
+        r24 = _extract_year_ret(ann, "2024")
+        rows.append(
+            {
+                "波段主出場": f"★ {label}" if is_cur else label,
+                "Calmar": pm["calmar_ratio"],
+                "年化(%)": pm["cagr_pct"],
+                "全期MDD(%)": pm["mdd_pct"],
+                "Dollar PF": pm["profit_factor"],
+                "勝率(%)": pm["win_rate_pct"],
+                "實買筆數": pm["total_trades"],
+                "2022空頭(%)": round(r22, 1) if r22 is not None else 0.0,
+                "2024震盪(%)": round(r24, 1) if r24 is not None else 0.0,
+                "OOS報酬(%)": oos.get("total_return_pct", 0.0),
+                "最長水下(日)": pm["max_underwater_days"],
+                "平均水位(%)": sz["avg_exposure_pct"],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def run_pre_registered_showdown(
+    stock_dfs: Dict[str, pd.DataFrame],
+    w_config: WBottomConfig,
+    bt_config: BacktestConfig,
+    trend_config: Optional[TrendBreakoutConfig] = None,
+    market_bull_map: Optional[Dict[str, bool]] = None,
+    market_ret60_map: Optional[Dict[str, float]] = None,
+    benchmark_df: Optional[pd.DataFrame] = None,
+    oos_split_date: str = DEFAULT_OOS_SPLIT_DATE,
+    max_position_pct: float = 25.0,
+    max_per_sector: int = 2,
+    eval_start_date: Optional[str] = None,
+    core_42_dfs: Optional[Dict[str, pd.DataFrame]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> pd.DataFrame:
+    """
+    執行預註冊 24 組候選參數 × 3 種摩擦成本情境 × 雙選股池存活者偏誤壓力對決：
+    - 候選網格：單筆風險 (0.75/1.0/1.25%) × 突破量比 (1.5/1.8x) × 最多持倉 (4/5檔) × 箱型天數 (40/50日) = 24 組。
+    - 三種成本情境：
+      1. 樂觀情境：最低手續費 1 元 + 單邊滑價 0.10%
+      2. 實務情境（主排名基準）：最低手續費 20 元 + 單邊滑價 0.15%
+      3. 壓力情境（淘汰檢驗）：最低手續費 20 元 + 單邊滑價 0.20%
+    - 預註冊硬性淘汰線（不事後修改標準）：
+      1. 實務全期 MDD < -20.0%（回撤逾 20%）
+      2. 實務 2022 空頭年報酬 < -8.0%（空頭虧逾 8%）
+      3. 實務或壓力情境 Dollar PF < 1.50
+      4. 實務平均資金曝險水位 < 35.0%（資金過度閒置）
+    - 演算法加速：全池僅需計算 4 組唯一訊號集 (40/50日 × 1.5/1.8x)，其餘 72~96 組倉位與摩擦變體直接複用訊號集秒算！
+    """
+    t_base = trend_config or TrendBreakoutConfig()
+    bt_base = replace(bt_config, strategy_type="trend")
+
+    shared_base_map = {
+        code: compute_trend_indicators(df, t_base)
+        for code, df in stock_dfs.items()
+        if df is not None and not df.empty
+    }
+    shared_close_lookup: Dict[str, Dict[str, float]] = {}
+    shared_dates_set = set()
+    for code, df in stock_dfs.items():
+        if df is not None and not df.empty:
+            c_clean = normalize_code(code)
+            d_list = df["date"].astype(str).tolist()
+            shared_dates_set.update(d_list)
+            shared_close_lookup[c_clean] = dict(zip(d_list, df["close"].astype(float)))
+    shared_sorted_dates = sorted(shared_dates_set)
+
+    core_base_map: Optional[Dict[str, pd.DataFrame]] = None
+    core_close_lookup: Dict[str, Dict[str, float]] = {}
+    core_sorted_dates: List[str] = []
+    has_core = bool(core_42_dfs and len(core_42_dfs) >= 10)
+    if has_core and core_42_dfs is not None:
+        core_base_map = {
+            code: compute_trend_indicators(df, t_base)
+            for code, df in core_42_dfs.items()
+            if df is not None and not df.empty
+        }
+        c_dates_set = set()
+        for code, df in core_42_dfs.items():
+            if df is not None and not df.empty:
+                c_clean = normalize_code(code)
+                d_list = df["date"].astype(str).tolist()
+                c_dates_set.update(d_list)
+                core_close_lookup[c_clean] = dict(zip(d_list, df["close"].astype(float)))
+        core_sorted_dates = sorted(c_dates_set)
+
+    lookbacks = [40, 50]
+    vol_mults = [1.5, 1.8]
+    risks = [0.75, 1.0, 1.25]
+    pos_caps = [4, 5]
+
+    # 預先計算 4 組 (lookback, vol_mult) 的全池原始訊號，大幅節省 18 倍重複掃描時間
+    signal_cache_main: Dict[Tuple[int, float], List[TradeRecord]] = {}
+    signal_cache_core: Dict[Tuple[int, float], List[TradeRecord]] = {}
+    sig_pairs = [(lb, vm) for lb in lookbacks for vm in vol_mults]
+    for idx_s, (lb, vm) in enumerate(sig_pairs):
+        if progress_callback:
+            progress_callback(0.08 + 0.32 * ((idx_s + 1) / len(sig_pairs)), f"產生候選訊號集 ({lb}日/{vm}x)...")
+        t_sig = replace(
+            t_base,
+            entry_lookback=lb,
+            vol_multiplier=vm,
+            use_vol_filter=(vm > 1.0),
+        )
+        all_tr_main: List[TradeRecord] = []
+        for code, df in stock_dfs.items():
+            if df is None or df.empty:
+                continue
+            r_one = simulate_stock_trades(
+                code,
+                df,
+                w_config,
+                bt_base,
+                trend_config=t_sig,
+                market_bull_map=market_bull_map,
+                oos_split_date=oos_split_date,
+                market_ret60_map=market_ret60_map,
+                compute_equity=False,
+                precomputed_base_ind=shared_base_map.get(code),
+                eval_start_date=eval_start_date,
+            )
+            all_tr_main.extend(r_one["trades"])
+        all_tr_main.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
+        signal_cache_main[(lb, vm)] = all_tr_main
+
+        if has_core and core_42_dfs is not None and core_base_map is not None:
+            all_tr_core: List[TradeRecord] = []
+            for code, df in core_42_dfs.items():
+                if df is None or df.empty:
+                    continue
+                r_c = simulate_stock_trades(
+                    code,
+                    df,
+                    w_config,
+                    bt_base,
+                    trend_config=t_sig,
+                    market_bull_map=market_bull_map,
+                    oos_split_date=oos_split_date,
+                    market_ret60_map=market_ret60_map,
+                    compute_equity=False,
+                    precomputed_base_ind=core_base_map.get(code),
+                    eval_start_date=eval_start_date,
+                )
+                all_tr_core.extend(r_c["trades"])
+            all_tr_core.sort(key=lambda x: (x.entry_date, -x.priority_score(), x.code))
+            signal_cache_core[(lb, vm)] = all_tr_core
+
+    bt_opt = replace(bt_base, min_fee_twd=1.0, slippage_pct=0.10)
+    bt_prac = replace(bt_base, min_fee_twd=20.0, slippage_pct=0.15)
+    bt_stress = replace(bt_base, min_fee_twd=20.0, slippage_pct=0.20)
+
+    combos = [
+        (lb, vm, rk, mp)
+        for lb in lookbacks
+        for vm in vol_mults
+        for rk in risks
+        for mp in pos_caps
+    ]
+    rows: List[Dict[str, Any]] = []
+    tot_c = len(combos)
+
+    for idx_c, (lb, vm, rk, mp) in enumerate(combos):
+        if progress_callback:
+            progress_callback(0.42 + 0.56 * ((idx_c + 1) / tot_c), f"壓力測試組別 ({idx_c + 1}/{tot_c})...")
+        t_sub = replace(t_base, entry_lookback=lb, vol_multiplier=vm, use_vol_filter=(vm > 1.0))
+        cached_tr = signal_cache_main[(lb, vm)]
+
+        res_prac = run_portfolio_backtest(
+            stock_dfs,
+            w_config,
+            bt_prac,
+            trend_config=t_sub,
+            max_positions=mp,
+            market_bull_map=market_bull_map,
+            benchmark_df=benchmark_df,
+            oos_split_date=oos_split_date,
+            sizing_mode="risk",
+            risk_per_trade_pct=rk,
+            max_position_pct=max_position_pct,
+            max_per_sector=max_per_sector,
+            market_ret60_map=market_ret60_map,
+            include_per_stock_table=False,
+            precomputed_close_lookup=shared_close_lookup,
+            precomputed_sorted_dates=shared_sorted_dates,
+            eval_start_date=eval_start_date,
+            precomputed_all_trades=cached_tr,
+        )
+        res_opt = run_portfolio_backtest(
+            stock_dfs,
+            w_config,
+            bt_opt,
+            trend_config=t_sub,
+            max_positions=mp,
+            market_bull_map=market_bull_map,
+            benchmark_df=benchmark_df,
+            oos_split_date=oos_split_date,
+            sizing_mode="risk",
+            risk_per_trade_pct=rk,
+            max_position_pct=max_position_pct,
+            max_per_sector=max_per_sector,
+            market_ret60_map=market_ret60_map,
+            include_per_stock_table=False,
+            precomputed_close_lookup=shared_close_lookup,
+            precomputed_sorted_dates=shared_sorted_dates,
+            eval_start_date=eval_start_date,
+            precomputed_all_trades=cached_tr,
+        )
+        res_stress = run_portfolio_backtest(
+            stock_dfs,
+            w_config,
+            bt_stress,
+            trend_config=t_sub,
+            max_positions=mp,
+            market_bull_map=market_bull_map,
+            benchmark_df=benchmark_df,
+            oos_split_date=oos_split_date,
+            sizing_mode="risk",
+            risk_per_trade_pct=rk,
+            max_position_pct=max_position_pct,
+            max_per_sector=max_per_sector,
+            market_ret60_map=market_ret60_map,
+            include_per_stock_table=False,
+            precomputed_close_lookup=shared_close_lookup,
+            precomputed_sorted_dates=shared_sorted_dates,
+            eval_start_date=eval_start_date,
+            precomputed_all_trades=cached_tr,
+        )
+
+        pm_p = res_prac["portfolio_metrics"]
+        pm_o = res_opt["portfolio_metrics"]
+        pm_s = res_stress["portfolio_metrics"]
+        sz_p = res_prac["sizing_summary"]
+        ann_p = res_prac["annual_df"]
+        oos_p = res_prac["split_metrics"]["oos"]
+
+        yr_rets = (
+            ann_p["策略報酬(%)"].to_numpy(dtype=float)
+            if (ann_p is not None and not ann_p.empty)
+            else np.array([0.0])
+        )
+        worst_yr = float(np.min(yr_rets)) if len(yr_rets) > 0 else 0.0
+        r_2022 = _extract_year_ret(ann_p, "2022")
+        r_2022_val = float(r_2022) if r_2022 is not None else 0.0
+
+        core_cagr = 0.0
+        bias_gap = 0.0
+        if has_core and core_42_dfs is not None:
+            res_core = run_portfolio_backtest(
+                core_42_dfs,
+                w_config,
+                bt_prac,
+                trend_config=t_sub,
+                max_positions=mp,
+                market_bull_map=market_bull_map,
+                benchmark_df=benchmark_df,
+                oos_split_date=oos_split_date,
+                sizing_mode="risk",
+                risk_per_trade_pct=rk,
+                max_position_pct=max_position_pct,
+                max_per_sector=max_per_sector,
+                market_ret60_map=market_ret60_map,
+                include_per_stock_table=False,
+                precomputed_close_lookup=core_close_lookup,
+                precomputed_sorted_dates=core_sorted_dates,
+                eval_start_date=eval_start_date,
+                precomputed_all_trades=signal_cache_core[(lb, vm)],
+            )
+            core_cagr = float(res_core["portfolio_metrics"]["cagr_pct"])
+            bias_gap = round(float(pm_p["cagr_pct"]) - core_cagr, 1)
+
+        fail_reasons: List[str] = []
+        if float(pm_p["mdd_pct"]) < -20.0:
+            fail_reasons.append("MDD>20%")
+        if r_2022_val < -8.0:
+            fail_reasons.append("22年虧>8%")
+        if float(pm_p["profit_factor"]) < 1.5 or float(pm_s["profit_factor"]) < 1.5:
+            fail_reasons.append("PF<1.5")
+        if float(sz_p["avg_exposure_pct"]) < 35.0:
+            fail_reasons.append("水位<35%")
+
+        passed = len(fail_reasons) == 0
+        verdict = "✅ 合格" if passed else ("❌ " + "/".join(fail_reasons))
+
+        row_d: Dict[str, Any] = {
+            "_pass": 1 if passed else 0,
+            "參數組 (箱型/量比/風險/檔數)": f"{lb}日 / {vm:.1f}x / 風險{rk:g}% / {mp}檔",
+            "預註冊檢驗": verdict,
+            "實務Calmar": pm_p["calmar_ratio"],
+            "實務年化(%)": pm_p["cagr_pct"],
+            "實務MDD(%)": pm_p["mdd_pct"],
+            "實務Dollar PF": pm_p["profit_factor"],
+            "壓力PF(20元+0.2%)": pm_s["profit_factor"],
+            "樂觀年化(1元+0.1%)": pm_o["cagr_pct"],
+            "平均水位(%)": sz_p["avg_exposure_pct"],
+            "均筆金額(元)": int(round(sz_p["avg_alloc_twd"])),
+            "2022空頭(%)": round(r_2022_val, 1),
+            "最差單年(%)": round(worst_yr, 1),
+            "OOS年化(%)": oos_p.get("cagr_pct", 0.0),
+            "最長水下(日)": pm_p["max_underwater_days"],
+            "最大連虧(筆)": pm_p["max_consecutive_losses"],
+        }
+        if has_core:
+            row_d["42檔年化(%)"] = round(core_cagr, 1)
+            row_d["偏誤落差(%)"] = bias_gap
+        rows.append(row_d)
+
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        out_df = (
+            out_df.sort_values(
+                by=["_pass", "實務Calmar", "平均水位(%)"],
+                ascending=[False, False, False],
+            )
+            .drop(columns=["_pass"])
+            .reset_index(drop=True)
+        )
+        out_df.insert(0, "排名", range(1, len(out_df) + 1))
+    return out_df

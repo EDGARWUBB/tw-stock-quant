@@ -77,9 +77,11 @@ DEFAULT_STOCK_POOL: Dict[str, Tuple[str, str]] = {
 # 全市場動態股名與市場別快取: code -> (name, "TW" | "TWO")
 _DYNAMIC_REGISTRY: Dict[str, Tuple[str, str]] = dict(DEFAULT_STOCK_POOL)
 _MARKET_QUOTES_CACHE: Dict[str, object] = {"ts": 0.0, "items": []}
+_DISPOSAL_CACHE: Dict[str, object] = {"ts": 0.0, "map": {}}
 
 _RE_COMMON_4DIGIT = re.compile(r"^[1-9]\d{3}$")
 _RE_ETF = re.compile(r"^00\d{2,4}[A-Z]?$")
+_RE_ROC_DATE = re.compile(r"(\d{2,3})[/.\-]?(\d{2})[/.\-]?(\d{2})")
 
 
 def _to_float(val: object) -> float:
@@ -208,6 +210,131 @@ def fetch_full_market_quotes(force_refresh: bool = False) -> List[Dict]:
         _MARKET_QUOTES_CACHE["items"] = items
 
     return items
+
+
+def get_latest_official_close_map(force_refresh: bool = False) -> Dict[str, float]:
+    """回傳證交所／櫃買中心最新官方原始收盤價對照表 (code -> raw_close)，供下單清單除權息價差校驗。"""
+    quotes = fetch_full_market_quotes(force_refresh=force_refresh)
+    out: Dict[str, float] = {}
+    for q in quotes:
+        c = str(q.get("code", "")).strip().upper()
+        px = _to_float(q.get("close", 0.0))
+        if c and px > 0:
+            out[c] = px
+    return out
+
+
+def _roc_tuple_to_int(y_str: str, m_str: str, d_str: str) -> int:
+    try:
+        return (int(y_str) + 1911) * 10000 + int(m_str) * 100 + int(d_str)
+    except ValueError:
+        return 0
+
+
+def _extract_disposal_tag(detail_text: str) -> str:
+    txt = str(detail_text or "")
+    for mins, label in [
+        ("二十五分鐘", "25分盤"),
+        ("25分鐘", "25分盤"),
+        ("二十分鐘", "20分盤"),
+        ("20分鐘", "20分盤"),
+        ("五分鐘", "5分盤"),
+        ("5分鐘", "5分盤"),
+        ("二分鐘", "2分盤"),
+        ("2分鐘", "2分盤"),
+    ]:
+        if mins in txt:
+            return f"⚠️處置股({label})"
+    return "⚠️處置股(分盤/預收)"
+
+
+def fetch_active_disposal_stocks(
+    ref_date_iso: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict[str, str]:
+    """
+    即時查詢證交所（TWSE）與櫃買中心（TPEX）官方處置有價證券公告 OpenAPI（快取 2 小時）：
+    回傳目前處於處置期間之普通股／ETF 對照表：{code: "⚠️處置股(20分盤)"}。
+    網路離線或非處置期間自動優雅降級回傳空字典。
+    """
+    now = time.time()
+    cached_map = _DISPOSAL_CACHE.get("map", {})
+    if (
+        not force_refresh
+        and isinstance(cached_map, dict)
+        and (now - float(_DISPOSAL_CACHE.get("ts", 0.0)) < 7200)
+        and ref_date_iso is None
+    ):
+        return dict(cached_map)
+
+    if ref_date_iso:
+        try:
+            ref_int = int(str(ref_date_iso)[:10].replace("-", ""))
+        except ValueError:
+            ref_int = int(time.strftime("%Y%m%d"))
+    else:
+        ref_int = int(time.strftime("%Y%m%d"))
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    disposal_map: Dict[str, str] = {}
+
+    # 1. 上市 TWSE 處置股
+    try:
+        r_tw = requests.get(
+            "https://openapi.twse.com.tw/v1/announcement/punish",
+            headers=headers,
+            timeout=6,
+        )
+        if r_tw.status_code == 200:
+            for row in r_tw.json():
+                code = str(row.get("Code", "")).strip().upper()
+                if not (_RE_COMMON_4DIGIT.match(code) or _RE_ETF.match(code)):
+                    continue
+                period = str(row.get("DispositionPeriod", ""))
+                matches = _RE_ROC_DATE.findall(period)
+                is_active = True
+                if len(matches) >= 2:
+                    d_start = _roc_tuple_to_int(*matches[0])
+                    d_end = _roc_tuple_to_int(*matches[-1])
+                    if d_start > 0 and d_end > 0:
+                        is_active = d_start <= ref_int <= d_end
+                if is_active:
+                    detail = f"{row.get('DispositionMeasures', '')} {row.get('Detail', '')}"
+                    disposal_map[code] = _extract_disposal_tag(detail)
+    except Exception:
+        pass
+
+    # 2. 上櫃 TPEX 處置股
+    try:
+        r_tp = requests.get(
+            "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information",
+            headers=headers,
+            timeout=6,
+        )
+        if r_tp.status_code == 200:
+            for row in r_tp.json():
+                code = str(row.get("SecuritiesCompanyCode", "")).strip().upper()
+                if not (_RE_COMMON_4DIGIT.match(code) or _RE_ETF.match(code)):
+                    continue
+                period = str(row.get("DispositionPeriod", ""))
+                matches = _RE_ROC_DATE.findall(period)
+                is_active = True
+                if len(matches) >= 2:
+                    d_start = _roc_tuple_to_int(*matches[0])
+                    d_end = _roc_tuple_to_int(*matches[-1])
+                    if d_start > 0 and d_end > 0:
+                        is_active = d_start <= ref_int <= d_end
+                if is_active:
+                    detail = str(row.get("DisposalCondition", ""))
+                    disposal_map[code] = _extract_disposal_tag(detail)
+    except Exception:
+        pass
+
+    if ref_date_iso is None:
+        _DISPOSAL_CACHE["ts"] = now
+        _DISPOSAL_CACHE["map"] = dict(disposal_map)
+
+    return disposal_map
 
 
 def get_liquid_market_funnel(

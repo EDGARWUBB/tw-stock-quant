@@ -15,9 +15,15 @@ from backtester import (
     MIN_RELIABLE_SAMPLE_SIZE,
     BacktestConfig,
     TradeRecord,
+    _fast_mtm_sell_proceeds,
+    compute_annual_breakdown,
     compute_period_split_metrics,
+    compute_risk_sized_shares,
+    compute_tw_trade_cashflows,
+    run_exit_mode_comparison,
     run_parameter_heatmap,
     run_portfolio_backtest,
+    run_pre_registered_showdown,
     simulate_stock_trades,
 )
 from charts import build_equity_html, build_kline_html, build_parameter_heatmap_html
@@ -42,7 +48,7 @@ from patterns.trend_breakout import (
     detect_trend_breakouts,
 )
 from patterns.w_bottom import WBottomConfig, detect_w_bottoms
-from scanner import scan_daily_signals
+from scanner import evaluate_held_positions, parse_holdings_text, scan_daily_signals
 from stock_universe import (
     get_liquid_market_funnel,
     get_liquid_market_tickers,
@@ -834,6 +840,154 @@ def test_qa_consistency_dual_axis_and_low_sample_regressions():
     assert tot_u >= tot_q >= len(sel_250) == 250
 
 
+def test_v2_warmup_dollar_pf_min_fee_annual_and_position_monitor():
+    """
+    驗證 v2.0 實戰量化升級五大不變量：
+    1. 20 元低消 vs 1 元低消真實現金流差異，且 _fast_mtm_sell_proceeds 100% 恆等於 compute_tw_trade_cashflows。
+    2. Dollar PF 修正：小倉位大賺 % + 大倉位虧損 % 時，Dollar PF 精準反映實際台幣總虧損 (< 1.0)，不被未加權 % PF (> 1.0) 欺騙。
+    3. eval_start_date 預暖機：回測起始日第 1 週即能觸發需 60 日均線/RS60 的突破訊號，且絕不混入起始日前舊交易。
+    4. compute_annual_breakdown 年度複利守恆與「年內獨立 MDD vs 跨年峰值 DD」雙口徑分離。
+    5. 掃描器與回測股數 100% 同口徑、大盤破季線自動歸零新倉股數、處置股標記與既有持倉出場健檢。
+    """
+    # 1. 低消與高速 MTM 恆等檢驗（8,000 元小額零股單）
+    cf_1 = compute_tw_trade_cashflows(80, 100.0, 105.0, fee_discount=0.28, min_fee_twd=1.0, slippage_pct=0.15)
+    cf_20 = compute_tw_trade_cashflows(80, 100.0, 105.0, fee_discount=0.28, min_fee_twd=20.0, slippage_pct=0.15)
+    assert cf_1["buy_fee_twd"] == 3.0 and cf_20["buy_fee_twd"] == 20.0
+    assert cf_20["net_pnl_twd"] < cf_1["net_pnl_twd"] - 30.0
+    fast_p = _fast_mtm_sell_proceeds(80, 105.0, 0.28, 20.0, 0.15, False)
+    assert abs(fast_p - cf_20["sell_proceeds_twd"]) < 1e-9
+
+    # 2. Dollar PF vs 未加權 % PF 差異檢驗
+    t_small_win = TradeRecord(
+        strategy_type="trend", code="1101", name="台泥", signal_date="2024-03-01", signal_idx=1,
+        entry_date="2024-03-04", entry_idx=2, entry_price=40.0, exit_date="2024-04-01", exit_idx=20,
+        exit_price=52.0, hold_days=20, gross_return_pct=30.0, net_return_pct=29.0,
+        exit_reason="通道出場", is_open=False, breakout_price=39.5, support_price=36.0,
+        shares=200, alloc_capital=8_000.0, alloc_pct=8.0, net_pnl_twd=2_320.0, equity_impact_pct=2.32,
+    )
+    t_big_loss = TradeRecord(
+        strategy_type="trend", code="2330", name="台積電", signal_date="2024-05-01", signal_idx=25,
+        entry_date="2024-05-02", entry_idx=26, entry_price=800.0, exit_date="2024-05-15", exit_idx=35,
+        exit_price=680.0, hold_days=10, gross_return_pct=-15.0, net_return_pct=-15.5,
+        exit_reason="跌回箱型停損", is_open=False, breakout_price=795.0, support_price=755.0,
+        shares=37, alloc_capital=29_600.0, alloc_pct=29.6, net_pnl_twd=-4_588.0, equity_impact_pct=-4.59,
+    )
+    eq_two = pd.DataFrame(
+        {
+            "date": ["2024-01-02", "2024-04-01", "2024-12-31", "2025-06-30"],
+            "equity": [100_000.0, 102_320.0, 97_732.0, 99_000.0],
+            "drawdown_pct": [0.0, 0.0, -4.48, -3.24],
+            "exposure_pct": [0.0, 8.0, 29.6, 0.0],
+            "benchmark_equity": [100_000.0, 105_000.0, 120_000.0, 132_000.0],
+        }
+    )
+    sp_dlr = compute_period_split_metrics([t_small_win, t_big_loss], eq_two, initial_capital=100_000.0)
+    full_dlr = sp_dlr["full"]
+    assert full_dlr["pct_profit_factor"] > 1.8, "舊未加權 % PF 會誤判為 >1.8 大賺"
+    assert full_dlr["profit_factor"] < 0.6, f"真實 Dollar PF 必須精準反映台幣虧損 (<0.6)，實得 {full_dlr['profit_factor']}"
+
+    # 3. 逐年連續拆解表：複利守恆 + 年內獨立 MDD vs 跨年峰值 DD 分離
+    ann = compute_annual_breakdown([t_small_win, t_big_loss], eq_two, initial_capital=100_000.0)
+    assert len(ann) == 2
+    r24 = float(ann.loc[ann["年度"] == "2024", "策略報酬(%)"].iloc[0])
+    r25 = float(ann.loc[ann["年度"] == "2025", "策略報酬(%)"].iloc[0])
+    compounded = ((1.0 + r24 / 100.0) * (1.0 + r25 / 100.0) - 1.0) * 100.0
+    assert abs(compounded - full_dlr["total_return_pct"]) < 0.25
+    # 2025 年淨值由 97,732 單調升至 99,000：年內獨立 MDD 必為 0.0%，但跨年峰值 DD 仍在 2024 高點 102,320 水下 (-3.2%)！
+    intra_25 = float(ann.loc[ann["年度"] == "2025", "年內獨立MDD(%)"].iloc[0])
+    glob_25 = float(ann.loc[ann["年度"] == "2025", "跨年峰值DD(%)"].iloc[0])
+    assert abs(intra_25 - 0.0) < 1e-6 and glob_25 < -3.0
+
+    # 4. eval_start_date 預暖機測試：第 71 根 K 線即為 eval_start_date 次日，因前 70 根已完成 MA60 與箱型暖機，必須能順利進場！
+    d0 = dt.date(2017, 10, 1)
+    warm_rows = []
+    for i in range(82):
+        if i < 50:
+            c, h, l_px = 90.0 + i * 0.15, 91.0 + i * 0.15, 89.0 + i * 0.15
+        elif i < 70:
+            c, h, l_px = 98.0, 100.0, 96.0
+        elif i == 70:
+            c, h, l_px = 102.0, 103.0, 99.5  # 剛進入 eval_start_date 首日即帶量突破！
+        else:
+            c = 103.0 + (i - 70) * 0.6
+            h, l_px = c + 1.0, c - 1.0
+        vol = 3_500_000.0 if i == 70 else 1_500_000.0
+        warm_rows.append(
+            {
+                "date": (d0 + dt.timedelta(days=i)).isoformat(),
+                "open": c,
+                "high": h,
+                "low": l_px,
+                "close": c,
+                "volume": vol,
+            }
+        )
+    df_warm = pd.DataFrame(warm_rows)
+    eval_d = (d0 + dt.timedelta(days=70)).isoformat()
+    tc_w = TrendBreakoutConfig(entry_lookback=20, exit_lookback=10, use_ma_filter=True, trend_ma_period=60)
+    bc_w = BacktestConfig(strategy_type="trend", initial_capital=100_000.0, min_fee_twd=20.0, slippage_pct=0.15)
+    # 若無預暖機（直接切 eval_d 起點），因長度不足 MA60 必為 0 筆交易；有預暖機則精準抓到第 1 筆且 equity_df 起點 == eval_d！
+    res_cold = simulate_stock_trades("2330", df_warm[df_warm["date"] >= eval_d].reset_index(drop=True), WBottomConfig(), bc_w, trend_config=tc_w)
+    res_warm = simulate_stock_trades("2330", df_warm, WBottomConfig(), bc_w, trend_config=tc_w, eval_start_date=eval_d)
+    assert len(res_cold["trades"]) == 0 and len(res_warm["trades"]) == 1
+    assert str(res_warm["equity_df"]["date"].iloc[0]) == eval_d
+
+    # 5. 盤後掃描器與回測倉位 100% 同口徑、空頭保護傘歸零、處置股標記與既有持倉出場健檢
+    df_brk_today = df_warm.iloc[:71].reset_index(drop=True)
+    b_bull, _, _ = scan_daily_signals(
+        {"2330": df_brk_today},
+        WBottomConfig(),
+        strategy_type="trend",
+        trend_config=tc_w,
+        recent_breakout_bars=1,
+        risk_per_trade_pct=0.75,
+        account_capital=100_000.0,
+        max_position_pct=25.0,
+        fee_discount=0.28,
+        min_fee_twd=20.0,
+        slippage_pct=0.15,
+        use_market_filter=True,
+        market_is_bull=True,
+        disposal_map={},
+        official_close_map={"2330": 102.0},
+    )
+    assert len(b_bull) == 1
+    exp_sh, _, _ = compute_risk_sized_shares(
+        100_000.0, 100_000.0, 102.0, float(b_bull.iloc[0]["參考停損價"]),
+        risk_per_trade_pct=0.75, max_position_pct=25.0, fee_discount=0.28, min_fee_twd=20.0, slippage_pct=0.15
+    )
+    assert int(b_bull.iloc[0]["建議股數(0.75%風險)"]) == exp_sh > 0
+    assert "明日T+1開盤可買" in str(b_bull.iloc[0]["操作建議"])
+
+    # 大盤跌破季線時，建議股數必須自動歸零並標示暫停新倉
+    b_bear, _, _ = scan_daily_signals(
+        {"2330": df_brk_today},
+        WBottomConfig(),
+        strategy_type="trend",
+        trend_config=tc_w,
+        recent_breakout_bars=1,
+        use_market_filter=True,
+        market_is_bull=False,
+        disposal_map={},
+        official_close_map={"2330": 102.0},
+    )
+    assert int(b_bear.iloc[0]["建議股數(1%風險)"]) == 0
+    assert "大盤破季線暫停新倉" in str(b_bear.iloc[0]["操作建議"])
+
+    # 既有持倉出場健檢：一檔高於防守價應顯示「順勢續抱」，一檔跌回箱頂下 -5% 應顯示「明日開盤賣出」
+    parsed_h = parse_holdings_text("2330 101.0 100.0 150\n2454 120.0 118.0 100")
+    df_broken = df_warm.copy()
+    df_broken.loc[len(df_broken) - 1, "close"] = 90.0  # 跌破箱頂 118*0.95 與 10日低點
+    diag_df = evaluate_held_positions(
+        parsed_h,
+        {"2330": df_warm, "2454": df_broken},
+        trend_config=tc_w,
+    )
+    assert len(diag_df) == 2
+    assert "順勢續抱" in str(diag_df.iloc[0]["動作診斷"])
+    assert "明日開盤賣出" in str(diag_df.iloc[1]["動作診斷"])
+
+
 if __name__ == "__main__":
     test_w_bottom_causality_and_liquidity_filter()
     print("[PASS] 20日均量流動性過濾（排除無量期）與無未來函數截斷測試通過")
@@ -851,3 +1005,5 @@ if __name__ == "__main__":
     print("[PASS] 全市場上市+上櫃動態篩選、實線箱型方框圖表與雙策略回測全部通過")
     test_line_bot_notify_formatting_and_config()
     print("[PASS] LINE 盤後推播固定參數、最新日過濾與訊息格式測試通過")
+    test_v2_warmup_dollar_pf_min_fee_annual_and_position_monitor()
+    print("[PASS] v2.0 預暖機、20元低消現金流、真實 Dollar PF、逐年拆解雙回撤與持倉出場健檢全部通過")

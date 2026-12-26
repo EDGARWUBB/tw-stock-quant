@@ -181,9 +181,16 @@ def format_line_message(
                     round(float(row_dict["箱頂突破價"]) * (1.0 - BOX_REENTRY_STOP_PCT / 100.0), 2),
                 )
             )
-            lines.append(f"{idx + 1}. {code} {name}")
+            limit_tag = (
+                f"｜T+1上限 {_fmt_price(row_dict['T+1追買上限價'])}"
+                if "T+1追買上限價" in row_dict and pd.notna(row_dict["T+1追買上限價"])
+                else ""
+            )
+            note_raw = str(row_dict.get("處置/價格校驗", "正常") or "正常")
+            note_suffix = f" ({note_raw})" if note_raw != "正常" else ""
+            lines.append(f"{idx + 1}. {code} {name}{note_suffix}")
             lines.append(
-                f"   收盤 {close_px}｜箱頂 {box_top}｜箱幅 {box_h:.1f}%"
+                f"   收盤 {close_px}｜箱頂 {box_top}｜箱幅 {box_h:.1f}%{limit_tag}"
             )
             lines.append(f"   量比 {vol_r:.2f}x｜假突破停損 {fail_stop}")
         if b_total > max_items_per_section:
@@ -296,6 +303,7 @@ def run_daily_scan_and_build_message(
     print("[4/4] 執行箱型突破掃描 (50日ATR箱型 / 量縮+量比≥1.8x / RS60 / MA60)...")
     trend_cfg = build_fixed_trend_config()
     mkt_ret60_map = market_latest.get("ret60_map", {}) if isinstance(market_latest, dict) else {}
+    mkt_is_bull = bool(market_latest.get("is_bull", True)) if isinstance(market_latest, dict) else True
     breakout_df, watchlist_df, _ = scan_daily_signals(
         stock_dfs=stock_dfs,
         w_config=WBottomConfig(),
@@ -309,6 +317,8 @@ def run_daily_scan_and_build_message(
         risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT,
         account_capital=DEFAULT_ACCOUNT_CAPITAL,
         max_position_pct=DEFAULT_MAX_POS_PCT,
+        use_market_filter=True,
+        market_is_bull=mkt_is_bull,
         market_ret60_map=mkt_ret60_map,  # type: ignore[arg-type]
     )
 
