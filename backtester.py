@@ -25,6 +25,8 @@ from patterns.trend_breakout import (
 from patterns.w_bottom import WBottomConfig, WBottomPattern, detect_w_bottoms
 from stock_universe import get_stock_name, get_stock_sector, is_etf, normalize_code
 
+ENGINE_VERSION = "2026.12.27-v2.1"
+
 
 @dataclass
 class BacktestConfig:

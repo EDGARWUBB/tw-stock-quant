@@ -5,10 +5,30 @@
 from __future__ import annotations
 
 import datetime as dt
+import importlib
+import sys
 from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 import streamlit as st
+
+# 防止 Streamlit Cloud 熱更新只重跑 app.py 而保留舊版 sys.modules 子模組造成 ImportError
+_REQUIRED_ENGINE_VERSION = "2026.12.27-v2.1"
+_LOCAL_RELOAD_ORDER = (
+    "stock_universe",
+    "patterns.trend_breakout",
+    "patterns.w_bottom",
+    "data_loader",
+    "backtester",
+    "scanner",
+    "charts",
+)
+_cached_bt = sys.modules.get("backtester")
+if _cached_bt is not None and getattr(_cached_bt, "ENGINE_VERSION", None) != _REQUIRED_ENGINE_VERSION:
+    for _mod_name in _LOCAL_RELOAD_ORDER:
+        if _mod_name in sys.modules:
+            importlib.reload(sys.modules[_mod_name])
+    st.cache_data.clear()
 
 from backtester import (
     DEFAULT_OOS_SPLIT_DATE,
