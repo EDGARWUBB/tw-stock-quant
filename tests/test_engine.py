@@ -322,7 +322,7 @@ def test_line_bot_notify_formatting_and_config():
     assert cfg.entry_lookback == 50
     assert cfg.exit_lookback == 20
     assert cfg.box_height_mode == "atr" and cfg.max_box_atr == 6.5
-    assert cfg.vol_multiplier == 1.8
+    assert cfg.vol_multiplier == 1.5
     assert cfg.use_vol_contraction and cfg.use_rs_filter
     assert cfg.use_ma_filter and cfg.trend_ma_period == 60
     assert cfg.use_horizontal_filter

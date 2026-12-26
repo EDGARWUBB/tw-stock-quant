@@ -13,7 +13,7 @@ import pandas as pd
 import streamlit as st
 
 # 防止 Streamlit Cloud 熱更新只重跑 app.py 而保留舊版 sys.modules 子模組造成 ImportError
-_REQUIRED_ENGINE_VERSION = "2026.12.27-v2.1"
+_REQUIRED_ENGINE_VERSION = "2026.12.27-v2.2"
 _LOCAL_RELOAD_ORDER = (
     "stock_universe",
     "patterns.trend_breakout",
@@ -250,11 +250,11 @@ def _get_frozen_defaults() -> Dict[str, Any]:
         "fee_discount": 0.28,
         "min_fee_twd": 20,
         "slippage_pct": 0.15,
-        # 10萬零股預註冊風控合格組（單筆風險 0.75% = 750元、最多 5 檔、單檔上限 25% = 2.5萬、同產業≤2檔）
+        # 10萬零股預註冊定案凍結組（單筆風險 0.75% = 750元、最多 5 檔、單檔上限 30% = 3萬、同產業≤2檔）
         "sizing_ui": "🎯 固定風險反推股數 (推薦)",
         "risk_per_trade": 0.75,
         "max_positions": 5,
-        "max_position_pct": 25,
+        "max_position_pct": 30,
         "max_per_sector": 2,
         "max_bt_stocks": 250,
     }
@@ -273,11 +273,14 @@ def _init_persistent_cfg() -> None:
 
 
 def _bind_wkey(name: str) -> str:
-    """在元件渲染前一刻確保 widget key 已由持久化 cfg 注入，杜絕條件切換後滑桿退回 min_value！"""
+    """
+    在元件渲染前一刻強制由持久化 cfg 同步至 widget key：
+    由於 Streamlit 會先執行使用者異動元件的 on_change 回呼（更新 cfg[name]）再重跑腳本主體，
+    因此無條件將 cfg[name] 寫回 wkey 可徹底杜絕 st.popover 內未異動滑桿被前端水合重置回 min_value 的 Bug！
+    """
     ver = int(st.session_state.get("cfg_ver", 0))
     wkey = f"w_{name}_v{ver}"
-    if wkey not in st.session_state or st.session_state[wkey] is None:
-        st.session_state[wkey] = st.session_state["cfg"][name]
+    st.session_state[wkey] = st.session_state["cfg"][name]
     return wkey
 
 
@@ -455,8 +458,9 @@ def render_methodology_disclosure(
     with st.expander("📖 回測假設、10萬零股低消摩擦拆解、預暖機與參數凍結說明", expanded=False):
         st.markdown(
             f"""
-- **10 萬本金零股實戰預註冊合格預設**：
-  - 預設以 **`100,000` 元（10 萬）** 本金、**單筆風險 `0.75%`（初始最多虧 750 元）**、**最多同時持倉 `5 檔`**、**單檔上限 `25%`（2.5 萬）**、**同產業上限 `2 檔`**、**實務保守低消 `20 元` + 單邊滑價 `0.15%`** 運作（通過全期 `MDD ≤ 20%`、`2022 空頭虧損 ≤ 8%`、`Dollar PF ≥ 1.5`、`平均水位 ≥ 35%` 四道硬性淘汰線）。
+- **10 萬本金零股實戰預註冊定案預設**：
+  - 預設以 **`100,000` 元（10 萬）** 本金、**50 日 ATR 箱型（6.5×）+ 1.5x 量比 + 20 日低點通道**、**單筆風險 `0.75%`（初始最多虧 750 元）**、**最多同時持倉 `5 檔`**、**單檔上限 `30%`（3 萬）**、**同產業上限 `2 檔`**、**實務保守低消 `20 元` + 單邊滑價 `0.15%`** 運作（通過全期 `MDD ≤ 20%`、`2022 空頭虧損 ≤ 8%`、`Dollar PF ≥ 1.5`、`平均水位 ≥ 35%` 四道硬性淘汰線）。
+  - **存活者偏誤與實盤合理預期**：在「250 檔當前成交值池」下 9 年實務年化約 `+23.7%`（MDD `-18.3%`、水下 393 日），但「精選 42 檔池」年化為 `+16.3%`、「全市場達標 ~550 檔全池」年化約 `+10%~+15%`（MDD 近 `-20%`、水下可達 1.5~2 年）。實盤請以 **年化 10%~16%、能承受近 20% 回撤與 1.5~2 年水下期** 作為心理預期基準，切勿直接套用 250 檔贏家池高估收益。
   - **券商低消實盤切換**：若您的券商已開啟 **「盤中／盤後零股手續費低消 1 元」**，可於右上角 `⚙️ 參數 → 回測區間 & 帳務設定` 將最低手續費由 `20 元` 改為 `1 元`。
 - **零冷啟動預暖機（Pre-Start Warm-up）与成交時點（零未來函數）**：
   - 回測載入個股與大盤時皆自動往前預抓 **`{WARMUP_CALENDAR_DAYS}` 個日曆日（約 125+ 個交易日）** 先完成 `MA60`、`RS60`、`50~70 日箱型` 與 `W 底轉折` 因果暖機，再嚴格限制 `signal_date >= 起始日` 進場計價，徹底消除期初 3.5 個月空手失真。
@@ -1510,7 +1514,10 @@ with tab2:
                     )
 
     # ---------------- 新增：既有持倉出場／移動防守健檢 ----------------
-    with st.expander("🛡️ 既有持倉出場／移動防守健檢（輸入手中持股，盤後一鍵診斷「續抱 ✅」或「明日開盤賣出 🚨」）", expanded=False):
+    with st.expander(
+        "🛡️ 既有持倉出場／移動防守健檢（輸入手中持股，盤後一鍵診斷「續抱 ✅」或「明日開盤賣出 🚨」）",
+        expanded=("holdings_diag_df" in st.session_state),
+    ):
         st.caption(
             "每行輸入一檔：`代碼 買進成本價 當初箱頂價 股數`（箱頂價與股數可省略，例如 `3231 115.5 113.5 150` 或 `2330 1050`）。"
             "系統依當前出場規則（假突破跌回箱頂、ATR初始停損、20日低點通道／ATR吊燈）自動計算今日有效防守價。"
@@ -1587,47 +1594,41 @@ with tab3:
     with b_c2:
         with st.popover("組合設定", use_container_width=True):
             _k = _bind_wkey("sizing_ui")
-            sizing_ui = st.radio(
+            st.radio(
                 "⚖️ 部位資金配置",
                 options=["🎯 固定風險反推股數 (推薦)", "📦 等權空位均分"],
                 key=_k,
                 on_change=_make_sync_cb("sizing_ui", _k),
             )
-            CFG["sizing_ui"] = sizing_ui
+            sizing_ui = str(CFG["sizing_ui"])
             sizing_mode = "risk" if sizing_ui.startswith("🎯") else "equal"
 
             if sizing_mode == "risk":
                 _k = _bind_wkey("risk_per_trade")
-                risk_per_trade_pct = float(
-                    st.slider(
-                        "🛡️ 單筆最大風險 (% 總資金)",
-                        0.25,
-                        2.50,
-                        step=0.25,
-                        key=_k,
-                        on_change=_make_sync_cb("risk_per_trade", _k),
-                        help="10萬本金預註冊實務預設 0.75%（初始最多虧 750 元），依『進場價 → 初始停損價（含台股稅費低消滑價）』距離自動反推買進零股股數。",
-                    )
+                st.slider(
+                    "🛡️ 單筆最大風險 (% 總資金)",
+                    0.25,
+                    2.50,
+                    step=0.25,
+                    key=_k,
+                    on_change=_make_sync_cb("risk_per_trade", _k),
+                    help="10萬本金定案預設 0.75%（初始最多虧 750 元），依『進場價 → 初始停損價（含台股稅費低消滑價）』距離自動反推買進零股股數。",
                 )
-                CFG["risk_per_trade"] = risk_per_trade_pct
-            else:
-                risk_per_trade_pct = float(CFG["risk_per_trade"])
+            risk_per_trade_pct = float(CFG["risk_per_trade"])
 
             _k = _bind_wkey("max_positions")
-            max_positions = int(
-                st.slider(
-                    "🔢 最多同時持倉檔數",
-                    1,
-                    20,
-                    key=_k,
-                    on_change=_make_sync_cb("max_positions", _k),
-                    help="10萬零股預註冊實務預設最多同時 5 檔（單檔上限 25%）；若為 100 萬以上資金可調至 8 檔。",
-                )
+            st.slider(
+                "🔢 最多同時持倉檔數",
+                1,
+                20,
+                key=_k,
+                on_change=_make_sync_cb("max_positions", _k),
+                help="10萬零股定案預設最多同時 5 檔（單檔上限 30%）；若為 100 萬以上資金可調至 8 檔。",
             )
-            CFG["max_positions"] = max_positions
+            max_positions = int(CFG["max_positions"])
 
             _k = _bind_wkey("max_position_pct")
-            max_pos_pct_val = st.slider(
+            st.slider(
                 "🧱 單檔最高倉位上限 (%)",
                 10,
                 50,
@@ -1635,35 +1636,30 @@ with tab3:
                 key=_k,
                 on_change=_make_sync_cb("max_position_pct", _k),
             )
-            CFG["max_position_pct"] = max_pos_pct_val
-            max_position_pct = float(max_pos_pct_val)
+            max_position_pct = float(CFG["max_position_pct"])
 
             _k = _bind_wkey("max_per_sector")
-            max_per_sector = int(
-                st.slider(
-                    "🏭 同產業最多同時持倉 (0=不限)",
-                    0,
-                    10,
-                    key=_k,
-                    on_change=_make_sync_cb("max_per_sector", _k),
-                    help="避免多頭時訊號同時擠在半導體或金融股導致高度相關曝險。",
-                )
+            st.slider(
+                "🏭 同產業最多同時持倉 (0=不限)",
+                0,
+                10,
+                key=_k,
+                on_change=_make_sync_cb("max_per_sector", _k),
+                help="避免多頭時訊號同時擠在半導體或金融股導致高度相關曝險。",
             )
-            CFG["max_per_sector"] = max_per_sector
+            max_per_sector = int(CFG["max_per_sector"])
 
             _k = _bind_wkey("max_bt_stocks")
-            max_bt_stocks = int(
-                st.slider(
-                    "🌐 全市場活躍股取成交值前 N 檔 (調至 700=全數納入)",
-                    50,
-                    800,
-                    step=50,
-                    key=_k,
-                    on_change=_make_sync_cb("max_bt_stocks", _k),
-                    help="因 9 年長歷史回測資料量較大，預設取成交值最高前 250 檔；拉至 700+ 即可與「找標的」一樣納入全數 ~550 檔流動性達標股。",
-                )
+            st.slider(
+                "🌐 全市場活躍股取成交值前 N 檔 (調至 700=全數納入)",
+                50,
+                800,
+                step=50,
+                key=_k,
+                on_change=_make_sync_cb("max_bt_stocks", _k),
+                help="因 9 年長歷史回測資料量較大，預設取成交值最高前 250 檔；拉至 700+ 即可與「找標的」一樣納入全數 ~550 檔流動性達標股。",
             )
-            CFG["max_bt_stocks"] = max_bt_stocks
+            max_bt_stocks = int(CFG["max_bt_stocks"])
 
     cost_tag_disp = f"低消 `{min_fee_twd}` 元｜滑價 `{slippage_pct:.2f}%`｜`{fee_discount:.2f}` 折"
     if pool_mode_bt == "🌐 全市場活躍股":
@@ -1837,7 +1833,7 @@ with tab3:
                     "Calmar / Sharpe",
                     f"{pm['calmar_ratio']:.2f}",
                     "pos" if pm["calmar_ratio"] >= 1.0 else "",
-                    f"Sharpe {pm['sharpe_ratio']:.2f} (曝險{pm['active_sharpe_ratio']:.2f})",
+                    f"Sharpe {pm['sharpe_ratio']:.2f} · Active Sharpe {pm['active_sharpe_ratio']:.2f}",
                 ),
                 (
                     "組合 MDD / 水下",
@@ -1948,7 +1944,10 @@ with tab3:
 
         # ---------------- 量化實驗室 A：波段主出場對決（M日低點通道 vs ATR 吊燈，含 2022 空頭與 2024 震盪年） ----------------
         if strategy_type == "trend" and "port_dfs" in st.session_state:
-            with st.expander("⚔️ 波段主出場對決（15/20/25日低點通道 vs 3.0/3.5/4.0×ATR 吊燈 — 含 2022 空頭與 2024 震盪年檢驗）", expanded=False):
+            with st.expander(
+                "⚔️ 波段主出場對決（15/20/25日低點通道 vs 3.0/3.5/4.0×ATR 吊燈 — 含 2022 空頭與 2024 震盪年檢驗）",
+                expanded=("port_exit_cmp" in st.session_state),
+            ):
                 if st.button("⚔️ 執行 6 種出場機制同池對決", key="btn_run_exit_cmp", use_container_width=True):
                     with st.spinner("正在同池比較 6 種出場機制（含預暖機與真實低消現金流）..."):
                         sz_a = st.session_state.get("port_sizing_args", {})
@@ -1973,34 +1972,71 @@ with tab3:
 
         # ---------------- 量化實驗室 B：預註冊 24 組參數 × 3 種摩擦情境 × 42/250檔雙池存活者偏誤對決矩陣 ----------------
         if strategy_type == "trend" and "port_dfs" in st.session_state:
-            with st.expander("🧪 10萬零股預註冊 24 組參數 × 3 種摩擦情境 × 42檔基準池雙池存活者偏誤對決矩陣", expanded=False):
+            with st.expander(
+                "🧪 10萬零股預註冊 24 組參數 × 3 種摩擦情境 × 42檔基準池雙池存活者偏誤對決矩陣",
+                expanded=("port_showdown_df" in st.session_state),
+            ):
                 st.caption(
                     "預註冊規則（不事後改標準）：單筆風險 `0.75 / 1.0 / 1.25%` × 量比 `1.5 / 1.8x` × 持倉 `4 / 5 檔` × 箱型 `40 / 50 日` 共 24 組；"
-                    "同時測試樂觀（`1元+0.10%`）、實務（`20元+0.15%`，主排名）、壓力（`20元+0.20%`）與 **精選 42 檔池** 偏誤折扣。"
+                    "同時測試樂觀（`1元+0.10%`）、實務（`20元+0.15%`，主排名）、壓力（`20元+0.20%`）與 **精選 42 檔基準池** 偏誤折扣。"
                     "淘汰線：`實務 MDD > 20%`、`2022 虧損 > 8%`、`Dollar PF < 1.5`、`平均水位 < 35%` 任一觸發即淘汰，合格組依 **實務 Calmar** 排名。"
                 )
-                sd_c1, sd_c2 = st.columns([1.4, 1.0], vertical_alignment="center")
+                cur_loaded_cnt = len(st.session_state["port_dfs"])
+                sd_pool_opts = (
+                    ["🌐 250檔全市場活躍池 (標準雙池對照)", f"📊 沿用目前回測池 ({cur_loaded_cnt}檔)"]
+                    if cur_loaded_cnt <= 60
+                    else [f"📊 沿用目前回測池 ({cur_loaded_cnt}檔)", "🌐 250檔全市場活躍池 (標準雙池對照)"]
+                )
+                sd_c0, sd_c1, sd_c2 = st.columns([1.2, 1.2, 0.9], vertical_alignment="center")
+                with sd_c0:
+                    sd_pool_choice = st.radio(
+                        "矩陣主池",
+                        options=sd_pool_opts,
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        key="sd_pool_radio",
+                    )
                 with sd_c1:
                     sd_cap_choice = st.radio(
                         "單檔倉位上限口徑",
-                        options=["單檔上限 25% (預註冊基準)", "單檔上限 30% (放寬對照)"],
+                        options=["單檔上限 30% (定案預設)", "單檔上限 25% (對照)"],
                         horizontal=True,
                         label_visibility="collapsed",
                         key="sd_cap_radio",
                     )
-                    sd_cap_pct = 25.0 if "25%" in sd_cap_choice else 30.0
+                    sd_cap_pct = 30.0 if "30%" in sd_cap_choice else 25.0
                 with sd_c2:
                     run_sd_btn = st.button("🧪 執行 24 組預註冊對決", key="btn_run_showdown", type="primary", use_container_width=True)
 
                 if run_sd_btn:
-                    sd_prog = st.progress(0.05, text="載入精選 42 檔低偏誤對照池...")
+                    sd_prog = st.progress(0.03, text="準備矩陣主池與 42 檔對照池...")
+                    warm_sd_start = compute_warmup_start_date(eval_start_used, WARMUP_CALENDAR_DAYS)
+                    if sd_pool_choice.startswith("🌐"):
+                        sd_tickers_250, _, _ = get_liquid_market_funnel(
+                            min_lots=float(min_lots_filter),
+                            min_turnover_m=float(min_turnover_m_filter),
+                            include_etf=False,
+                            max_stocks=250,
+                        )
+                        sd_main_dfs = batch_load_stock_data(
+                            sd_tickers_250,
+                            start_date=warm_sd_start,
+                            end_date=end_str,
+                            chunk_size=75,
+                        )
+                        sd_main_label = f"250檔全市場活躍池 (實載 {len(sd_main_dfs)} 檔)"
+                    else:
+                        sd_main_dfs = st.session_state["port_dfs"]
+                        sd_main_label = f"目前回測池 ({len(sd_main_dfs)} 檔)"
+
                     core_42_dfs = batch_load_stock_data(
                         list(DEFAULT_STOCK_POOL.keys()),
-                        start_date=compute_warmup_start_date(eval_start_used, WARMUP_CALENDAR_DAYS),
+                        start_date=warm_sd_start,
                         end_date=end_str,
                     )
+                    st.session_state["port_showdown_meta"] = f"主池：{sd_main_label} ｜ 對照池：精選42檔 ｜ 單檔上限：{sd_cap_pct:g}%"
                     st.session_state["port_showdown_df"] = run_pre_registered_showdown(
-                        st.session_state["port_dfs"],
+                        sd_main_dfs,
                         w_cfg,
                         bt_cfg,
                         trend_config=trend_cfg,
@@ -2017,6 +2053,8 @@ with tab3:
                     sd_prog.empty()
 
                 if "port_showdown_df" in st.session_state and not st.session_state["port_showdown_df"].empty:
+                    if st.session_state.get("port_showdown_meta"):
+                        st.caption(f"📌 **{st.session_state['port_showdown_meta']}**")
                     sd_df = st.session_state["port_showdown_df"]
                     st.dataframe(sd_df, use_container_width=True, hide_index=True, height=360)
                     sd_csv = sd_df.to_csv(index=False).encode("utf-8-sig")

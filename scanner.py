@@ -200,26 +200,26 @@ def scan_daily_signals(
                 row_item = {
                     "代碼": code,
                     "名稱": name,
-                    "產業": sec,
                     "操作建議": action_tag,
-                    "突破日": matched_sig.signal_date,
+                    f"建議股數({risk_per_trade_pct:g}%風險)": rec_shares,
+                    "預估投入(元)": int(round(est_cost_twd)) if rec_shares > 0 else 0,
                     "最新收盤": round(eff_close, 2),
                     "箱頂突破價": round(eff_box_top, 2),
                     "T+1追買上限價": round(max_buy_limit, 2),
                     "參考停損價": round(suggested_stop, 2),
+                    "突破量比": matched_sig.vol_ratio,
+                    "處置/價格校驗": note_tag,
+                    "突破日": matched_sig.signal_date,
+                    "產業": sec,
                 }
                 if use_box_reentry_stop:
                     row_item["假突破停損價"] = round(box_fail_price, 2)
                 row_item[f"{t_cfg.exit_lookback}日防守價"] = round(eff_def_low, 2)
-                row_item[f"建議股數({risk_per_trade_pct:g}%風險)"] = rec_shares
-                row_item["預估投入(元)"] = int(round(est_cost_twd)) if rec_shares > 0 else 0
                 row_item["預估停損風險(元)"] = int(round(est_risk_twd)) if rec_shares > 0 else 0
                 row_item["箱幅(%)"] = matched_sig.box_height_pct
                 row_item["箱高(ATR)"] = matched_sig.box_height_atr
                 row_item["相對大盤RS(%)"] = matched_sig.rs_60d_pct
-                row_item["突破量比"] = matched_sig.vol_ratio
                 row_item["20日均量(張)"] = int(matched_sig.avg_lots_20d)
-                row_item["處置/價格校驗"] = note_tag
                 breakout_rows.append(row_item)
                 signal_lookup[f"A:{code}"] = matched_sig
                 continue
