@@ -40,18 +40,18 @@ STREAMLIT_APP_URL = "https://tw-stock-quant-lkv7lfnepezz6kv3r3k2mk.streamlit.app
 LINE_PUSH_API_URL = "https://api.line.me/v2/bot/message/push"
 LINE_MAX_TEXT_LEN = 4900  # LINE 單則文字上限 5,000 字，預留緩衝
 
-# 固定策略參數（10萬零股實戰預註冊定案凍結版：50日ATR箱型 / 1.5x量比 / 0.75%風險 / 5檔 / 30%上限 / 20日通道）
+# 固定策略參數（10萬零股高報酬最穩高原定案版：50日ATR箱型 / 1.6x量比 / 1.25%風險 / 5檔 / 30%上限 / 20日通道）
 ENTRY_LOOKBACK = 50
 EXIT_LOOKBACK = 20
 MAX_BOX_ATR = 6.5
 MAX_BOX_HEIGHT_PCT = 15.0
-VOL_MULTIPLIER = 1.5
+VOL_MULTIPLIER = 1.6
 BOX_REENTRY_STOP_PCT = 5.0  # 假突破停損價 = 箱頂 × 0.95
 WATCH_DISTANCE_PCT = 3.0    # 距離箱頂 3% 以內（-3% ~ 0%）
 MIN_AVG_LOTS_20D = 1000.0
 MIN_AVG_TURNOVER_M_20D = 50.0
 DEFAULT_ACCOUNT_CAPITAL = 100_000.0
-DEFAULT_RISK_PER_TRADE_PCT = 0.75
+DEFAULT_RISK_PER_TRADE_PCT = 1.25
 DEFAULT_MAX_POS_PCT = 30.0
 
 
